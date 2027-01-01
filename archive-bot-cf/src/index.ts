@@ -8,6 +8,16 @@ const JSON_HEADERS = {
   'Cache-Control': 'no-store',
 }
 
+function constantTimeEqual(a: string, b: string): boolean {
+  const enc = new TextEncoder()
+  const ab = enc.encode(a)
+  const bb = enc.encode(b)
+  if (ab.length !== bb.length) return false
+  let diff = 0
+  for (let i = 0; i < ab.length; i++) diff |= ab[i] ^ bb[i]
+  return diff === 0
+}
+
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url)
@@ -22,8 +32,15 @@ export default {
 
     // 一键初始化端点：注册 Telegram Webhook + 命令菜单 + 初始化 D1 表结构
     if (request.method === 'GET' && url.pathname === '/setup') {
+      const expectedSecret = String(env.WEBHOOK_SECRET || '').trim()
+      if (!expectedSecret) {
+        return new Response(
+          JSON.stringify({ ok: false, error: 'WEBHOOK_SECRET not configured' }),
+          { status: 503, headers: JSON_HEADERS }
+        )
+      }
       const secret = url.searchParams.get('secret') || ''
-      if (env.WEBHOOK_SECRET && secret !== env.WEBHOOK_SECRET) {
+      if (!constantTimeEqual(secret, expectedSecret)) {
         return new Response(JSON.stringify({ ok: false, error: 'Invalid secret' }), {
           status: 403,
           headers: JSON_HEADERS,
@@ -35,7 +52,7 @@ export default {
         const webhookUrl = `${url.origin}/webhook`
         await tgCall(env, 'setWebhook', {
           url: webhookUrl,
-          ...(env.WEBHOOK_SECRET ? { secret_token: env.WEBHOOK_SECRET } : {}),
+          secret_token: expectedSecret,
           allowed_updates: [
             'message',
             'callback_query',
@@ -50,6 +67,7 @@ export default {
             ok: true,
             webhookUrl,
             commands: BOT_COMMANDS.map((c) => `/${c.command}`),
+            webhookSecretEnforced: true,
           }),
           { status: 200, headers: JSON_HEADERS }
         )
@@ -64,13 +82,15 @@ export default {
       }
     }
 
-    // Telegram Webhook 入口
+    // Telegram Webhook 入口（强制校验 secret_token，未配置时 fail-closed）
     if (request.method === 'POST' && url.pathname === '/webhook') {
-      if (env.WEBHOOK_SECRET) {
-        const headerSecret = request.headers.get('x-telegram-bot-api-secret-token') || ''
-        if (headerSecret !== env.WEBHOOK_SECRET) {
-          return new Response('Unauthorized', { status: 401 })
-        }
+      const expectedSecret = String(env.WEBHOOK_SECRET || '').trim()
+      if (!expectedSecret) {
+        return new Response('Webhook secret not configured', { status: 503 })
+      }
+      const headerSecret = request.headers.get('x-telegram-bot-api-secret-token') || ''
+      if (!constantTimeEqual(headerSecret, expectedSecret)) {
+        return new Response('Unauthorized', { status: 401 })
       }
 
       let update: TgUpdate
