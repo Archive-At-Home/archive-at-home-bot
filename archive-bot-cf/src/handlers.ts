@@ -1,0 +1,835 @@
+import {
+  ServiceApiError,
+  buildArchiveVariantUrl,
+  formatPrefsLabel,
+  getLoginUrl,
+  getMe,
+  isHathArchiveUrl,
+  parseGallery,
+  resetApiKey,
+} from './aah-api'
+import {
+  getSavedArchiveLink,
+  getUserApiKey,
+  getUserPrefs,
+  popInlineSpoiler,
+  saveArchiveLink,
+  saveInlineSpoiler,
+  setUserApiKey,
+  setUserPrefs,
+} from './db'
+import {
+  GALLERY_URL_RE,
+  SAMPLE_URL_RE,
+  escapeHtml,
+  getGalleryInfo,
+  resolveSampleToGallery,
+} from './ehentai'
+import {
+  TelegramApiError,
+  answerCallbackQuery,
+  deleteMessage,
+  editMessageCaption,
+  editMessageText,
+  getBotIdentity,
+  sendMessage,
+  sendPhoto,
+  tgCall,
+} from './telegram'
+import type {
+  DownloadPrefs,
+  Env,
+  InlineKeyboardButton,
+  InlineKeyboardMarkup,
+  TgCallbackQuery,
+  TgChosenInlineResult,
+  TgInlineQuery,
+  TgMessage,
+  TgUpdate,
+} from './types'
+
+export const BOT_COMMANDS = [
+  { command: 'start', description: '开始使用' },
+  { command: 'login', description: '一键授权登录' },
+  { command: 'bind', description: '粘贴 API Key 绑定（/bind sk-xxx）' },
+  { command: 'myinfo', description: '查看余额与账号状态' },
+  { command: 'settings', description: '下载偏好设置（原档 / 重采样）' },
+  { command: 'help', description: '帮助文档' },
+]
+
+function getAccountBotUsername(env: Env): string {
+  return (env.ACCOUNT_BOT_USERNAME || 'ArchiveAtHome_Loginbot').replace(/^@/, '')
+}
+
+function buildLoginMarkup(env: Env, botUsername: string, botId: number): InlineKeyboardMarkup {
+  const accountBot = getAccountBotUsername(env)
+  return {
+    inline_keyboard: [
+      [
+        {
+          text: `🔑 通过 @${accountBot} 一键授权（推荐）`,
+          url: `https://t.me/${accountBot}?start=auth_${botUsername}`,
+        },
+      ],
+      [
+        {
+          text: '⚡ Mini App 直接登录',
+          web_app: { url: getLoginUrl(env, botUsername, botId) },
+        },
+        {
+          text: '🔗 网页登录',
+          url: getLoginUrl(env, botUsername),
+        },
+      ],
+    ],
+  }
+}
+
+function buildSettingsText(prefs: DownloadPrefs): string {
+  return (
+    `⚙️ <b>下载偏好设置</b>\n\n` +
+    `• 默认画质：<b>${prefs.resampled ? '重采样 (1280x)' : '原档 (Original)'}</b>\n` +
+    `• 压缩包标题：<b>${prefs.jpTitle ? '日语标题' : '英文 / 默认标题'}</b>\n\n` +
+    `<i>说明：服务端固定解锁原档，已解锁的链接可免费无损切换重采样与标题语言，不会额外消耗 GP。</i>`
+  )
+}
+
+function buildSettingsMarkup(prefs: DownloadPrefs): InlineKeyboardMarkup {
+  return {
+    inline_keyboard: [
+      [
+        {
+          text: `${!prefs.resampled ? '✅ ' : ''}原档 (Original)`,
+          callback_data: `pref|0|${prefs.jpTitle ? 1 : 0}`,
+        },
+        {
+          text: `${prefs.resampled ? '✅ ' : ''}重采样 (1280x)`,
+          callback_data: `pref|1|${prefs.jpTitle ? 1 : 0}`,
+        },
+      ],
+      [
+        {
+          text: `${prefs.jpTitle ? '✅ ' : ''}日语标题`,
+          callback_data: `pref|${prefs.resampled ? 1 : 0}|1`,
+        },
+        {
+          text: `${!prefs.jpTitle ? '✅ ' : ''}英文 / 默认标题`,
+          callback_data: `pref|${prefs.resampled ? 1 : 0}|0`,
+        },
+      ],
+    ],
+  }
+}
+
+function buildDownloadResultMarkup(
+  gid: string,
+  token: string,
+  rawUrl: string,
+  prefs: DownloadPrefs
+): InlineKeyboardMarkup {
+  const finalUrl = buildArchiveVariantUrl(rawUrl, prefs)
+  const rows: InlineKeyboardButton[][] = [
+    [
+      { text: '🔗 复制下载链接', copy_text: { text: finalUrl } },
+      { text: '📥 跳转下载', url: finalUrl },
+    ],
+  ]
+
+  if (isHathArchiveUrl(rawUrl)) {
+    rows.push([
+      {
+        text: prefs.resampled ? '📐 切换为原档' : '🗜 切换重采样 1280x',
+        callback_data: `var|${gid}|${token}|${prefs.resampled ? 0 : 1}|${prefs.jpTitle ? 1 : 0}`,
+      },
+      {
+        text: prefs.jpTitle ? '🇬🇧 切英文标题' : '🇯🇵 切日语标题',
+        callback_data: `var|${gid}|${token}|${prefs.resampled ? 1 : 0}|${prefs.jpTitle ? 0 : 1}`,
+      },
+    ])
+  }
+
+  rows.push([
+    { text: '🌐 跳转画廊', url: `https://e-hentai.org/g/${gid}/${token}/` },
+    { text: '🔄 强制重新解析', callback_data: `dl|${gid}|${token}|force` },
+  ])
+
+  return { inline_keyboard: rows }
+}
+
+function stripStatusFooter(caption: string): string {
+  return caption.replace(
+    /\n\n(?:⏳ 正在获取下载链接，请稍等\.\.\.|✅ 下载链接获取成功[\s\S]*|❌ 下载链接获取失败：[\s\S]*)$/,
+    ''
+  )
+}
+
+async function replyNeedLogin(
+  env: Env,
+  chatId: number,
+  chatType: string,
+  text: string,
+  replyToMessageId?: number
+) {
+  const bot = await getBotIdentity(env)
+  if (chatType !== 'private') {
+    await sendMessage(
+      env,
+      chatId,
+      `${text}\n\n请私聊机器人完成注册登录：@${bot.username}`,
+      { replyToMessageId }
+    )
+    return
+  }
+  await sendMessage(env, chatId, text, {
+    replyToMessageId,
+    replyMarkup: buildLoginMarkup(env, bot.username, bot.id),
+    parseMode: 'HTML',
+  })
+}
+
+async function replyGalleryInfo(
+  env: Env,
+  chatId: number,
+  chatType: string,
+  galleryUrl: string,
+  gid: string,
+  token: string,
+  replyToMessageId?: number,
+  thumbOverride?: string | null
+) {
+  const waitMsg = await sendMessage(env, chatId, '🔍 正在解析画廊信息...', {
+    replyToMessageId,
+  })
+
+  try {
+    const info = await getGalleryInfo(env, gid, token)
+    const bot = await getBotIdentity(env)
+    const keyboard: InlineKeyboardButton[][] = [
+      [{ text: '🌐 跳转画廊', url: galleryUrl }],
+    ]
+
+    let hasSpoiler = info.isH
+    if (chatType === 'private') {
+      hasSpoiler = false
+      keyboard[0].push({
+        text: '📦 归档下载',
+        callback_data: `dl|${gid}|${token}`,
+      })
+      if (env.AD_TEXT && env.AD_URL) {
+        keyboard.push([{ text: env.AD_TEXT, url: env.AD_URL }])
+      }
+    } else {
+      keyboard[0].push({
+        text: '🤖 在 Bot 中打开',
+        url: `https://t.me/${bot.username}?start=${gid}_${token}`,
+      })
+    }
+
+    const photo = thumbOverride || info.thumb
+    const photoProxy = (env.PHOTO_PROXY_URL || '').trim()
+    const replyMarkup: InlineKeyboardMarkup = { inline_keyboard: keyboard }
+
+    try {
+      await sendPhoto(env, chatId, photo, {
+        caption: info.captionHtml,
+        replyMarkup,
+        hasSpoiler,
+        parseMode: 'HTML',
+        replyToMessageId,
+      })
+    } catch (err) {
+      if (
+        err instanceof TelegramApiError &&
+        photoProxy &&
+        !photo.startsWith(photoProxy) &&
+        /wrong type of the web page content|failed to get http url content/i.test(err.description)
+      ) {
+        await sendPhoto(env, chatId, photoProxy + photo, {
+          caption: info.captionHtml,
+          replyMarkup,
+          hasSpoiler,
+          parseMode: 'HTML',
+          replyToMessageId,
+        })
+      } else {
+        throw err
+      }
+    }
+
+    await deleteMessage(env, chatId, waitMsg.message_id)
+  } catch {
+    await editMessageText(
+      env,
+      chatId,
+      waitMsg.message_id,
+      '❌ 画廊解析失败，请检查链接或稍后再试'
+    )
+  }
+}
+
+async function handleMessage(env: Env, msg: TgMessage) {
+  const text = (msg.text || '').trim()
+  if (!text || !msg.from) return
+
+  const chatId = msg.chat.id
+  const chatType = msg.chat.type
+  const userId = msg.from.id
+  const bot = await getBotIdentity(env)
+
+  // Command parsing
+  if (text.startsWith('/')) {
+    const [cmdRaw, ...rest] = text.split(/\s+/)
+    const [cmdName, cmdTarget] = cmdRaw.slice(1).split('@')
+    if (cmdTarget && cmdTarget.toLowerCase() !== bot.username.toLowerCase()) {
+      return
+    }
+    const arg = rest[0] || ''
+
+    switch (cmdName.toLowerCase()) {
+      case 'start': {
+        if (chatType !== 'private' && !cmdTarget) return
+        if (arg.startsWith('sk-')) {
+          try {
+            const data = await getMe(env, arg)
+            await setUserApiKey(env.BOT_DB, userId, arg)
+            await sendMessage(
+              env,
+              chatId,
+              `✅ 授权绑定成功！\n👤 账号：${escapeHtml(data.user?.nickname || data.user?.id || '—')}\n💰 剩余 GP：${data.balance ?? 0}\n\n现在直接发送 E-Hentai / ExHentai 画廊链接即可解析，发送 /settings 可设置原档或重采样偏好。`,
+              { replyToMessageId: msg.message_id }
+            )
+          } catch {
+            await sendMessage(
+              env,
+              chatId,
+              '❌ 授权 Token 无效或已过期，请点击 /login 重新授权。',
+              { replyToMessageId: msg.message_id }
+            )
+          }
+          return
+        }
+        if (arg.includes('_')) {
+          const [gid, token] = arg.split('_', 2)
+          if (/^\d+$/.test(gid) && /^[0-9a-f]{10}$/i.test(token)) {
+            await replyGalleryInfo(
+              env,
+              chatId,
+              chatType,
+              `https://e-hentai.org/g/${gid}/${token}/`,
+              gid,
+              token,
+              msg.message_id
+            )
+            return
+          }
+        }
+        const existingKey = await getUserApiKey(env.BOT_DB, userId)
+        if (!existingKey) {
+          await replyNeedLogin(
+            env,
+            chatId,
+            chatType,
+            '请先点击下方按钮完成登录授权，随后即可发送画廊链接获取归档下载。',
+            msg.message_id
+          )
+          return
+        }
+        await sendMessage(
+          env,
+          chatId,
+          '✅ 已就绪，直接发送画廊链接即可解析。\n• /myinfo 查看余额与 API Key\n• /settings 设置默认下载画质（原档 / 重采样 1280x）',
+          { replyToMessageId: msg.message_id }
+        )
+        return
+      }
+
+      case 'login': {
+        await replyNeedLogin(
+          env,
+          chatId,
+          chatType,
+          '点击下方按钮一键登录，或在私聊发送 <code>/bind sk-你的APIKey</code>（可从官方账号中心 Bot 或官网复制）：',
+          msg.message_id
+        )
+        return
+      }
+
+      case 'bind': {
+        if (chatType !== 'private') {
+          await deleteMessage(env, chatId, msg.message_id)
+          await sendMessage(
+            env,
+            chatId,
+            `⚠️ 为了保护你的 API Key，请私聊机器人执行绑定：@${bot.username}`
+          )
+          return
+        }
+        const keyCandidate = arg.trim()
+        if (!keyCandidate || !keyCandidate.startsWith('sk-')) {
+          await sendMessage(
+            env,
+            chatId,
+            `请按格式发送：<code>/bind sk-xxxxxxxxxxxx</code>\n\n可在 @${getAccountBotUsername(env)} 或官网控制台获取你的 API Key。`,
+            { replyToMessageId: msg.message_id, parseMode: 'HTML' }
+          )
+          return
+        }
+        // 删除包含明文 Key 的用户消息以防泄露
+        await deleteMessage(env, chatId, msg.message_id)
+        try {
+          const data = await getMe(env, keyCandidate)
+          await setUserApiKey(env.BOT_DB, userId, keyCandidate)
+          await sendMessage(
+            env,
+            chatId,
+            `✅ API Key 验证并绑定成功！\n👤 账号：${escapeHtml(data.user?.nickname || data.user?.id || '—')}\n💰 剩余 GP：${data.balance ?? 0}\n\n现在直接发送 E-Hentai / ExHentai 画廊链接即可解析。`
+          )
+        } catch (err) {
+          await sendMessage(
+            env,
+            chatId,
+            `❌ API Key 无效或验证失败：${err instanceof Error ? err.message : '请检查后重试'}`
+          )
+        }
+        return
+      }
+
+      case 'settings': {
+        if (chatType !== 'private') {
+          await sendMessage(env, chatId, `请私聊机器人配置个人下载偏好：@${bot.username}`, {
+            replyToMessageId: msg.message_id,
+          })
+          return
+        }
+        const prefs = await getUserPrefs(env.BOT_DB, userId)
+        await sendMessage(env, chatId, buildSettingsText(prefs), {
+          replyToMessageId: msg.message_id,
+          replyMarkup: buildSettingsMarkup(prefs),
+          parseMode: 'HTML',
+        })
+        return
+      }
+
+      case 'myinfo': {
+        const apiKey = await getUserApiKey(env.BOT_DB, userId)
+        if (!apiKey) {
+          await replyNeedLogin(env, chatId, chatType, '请先登录后再查看账户信息。', msg.message_id)
+          return
+        }
+        try {
+          const data = await getMe(env, apiKey)
+          const p = data.user || {}
+          const prefs = await getUserPrefs(env.BOT_DB, userId)
+          let reply =
+            `🆔 用户 ID：${escapeHtml(p.id || '—')}\n` +
+            `👤 昵称：${escapeHtml(p.nickname || '—')}\n` +
+            `📮 邮箱：${escapeHtml(p.email || '—')}\n` +
+            `🔐 登录方式：${escapeHtml(p.provider || '—')}\n` +
+            `📦 账号状态：${escapeHtml(p.status || '—')}\n` +
+            `💰 剩余 GP：${data.balance ?? 0}\n` +
+            `⚙️ 下载偏好：${formatPrefsLabel(prefs)}`
+
+          if (chatType === 'private') {
+            const accountBot = getAccountBotUsername(env)
+            await sendMessage(env, chatId, reply, {
+              replyToMessageId: msg.message_id,
+              parseMode: 'HTML',
+              replyMarkup: {
+                inline_keyboard: [
+                  [
+                    { text: '⚙️ 下载偏好', callback_data: 'open_settings' },
+                    { text: '🔄 切换 / 重新登录', callback_data: 'open_login' },
+                  ],
+                  [
+                    {
+                      text: '🚀 账号管理 / 助推解锁 VIP',
+                      url: `https://t.me/${accountBot}`,
+                    },
+                  ],
+                ],
+              },
+            })
+          } else {
+            await sendMessage(env, chatId, reply, {
+              replyToMessageId: msg.message_id,
+              parseMode: 'HTML',
+            })
+          }
+        } catch (err) {
+          if (err instanceof ServiceApiError && err.status === 401) {
+            await sendMessage(env, chatId, '登录已失效，请重新使用 /login 授权。', {
+              replyToMessageId: msg.message_id,
+            })
+            return
+          }
+          await sendMessage(
+            env,
+            chatId,
+            `❌ 获取账户信息失败：${err instanceof Error ? err.message : '未知错误'}`,
+            { replyToMessageId: msg.message_id }
+          )
+        }
+        return
+      }
+
+      case 'help': {
+        const docsUrl = env.DOCS_URL || 'https://archive-at-home.org/docs/guide/overview'
+        await sendMessage(env, chatId, `📖 点击查看使用指南与下载说明：\n${docsUrl}`, {
+          replyToMessageId: msg.message_id,
+        })
+        return
+      }
+    }
+    return
+  }
+
+  // Gallery URL detection
+  const galleryMatch = text.match(GALLERY_URL_RE)
+  if (galleryMatch) {
+    await replyGalleryInfo(
+      env,
+      chatId,
+      chatType,
+      galleryMatch[0],
+      galleryMatch[1],
+      galleryMatch[2],
+      msg.message_id
+    )
+    return
+  }
+
+  // Sample URL (/s/...) detection
+  const sampleMatch = text.match(SAMPLE_URL_RE)
+  if (sampleMatch) {
+    try {
+      const resolved = await resolveSampleToGallery(env, sampleMatch[0])
+      await replyGalleryInfo(
+        env,
+        chatId,
+        chatType,
+        resolved.galleryUrl,
+        resolved.gid,
+        resolved.token,
+        msg.message_id,
+        resolved.thumb
+      )
+    } catch {
+      await sendMessage(env, chatId, '❌ 样本页解析失败，请检查链接或稍后再试', {
+        replyToMessageId: msg.message_id,
+      })
+    }
+  }
+}
+
+async function handleCallbackQuery(env: Env, query: TgCallbackQuery) {
+  const data = query.data || ''
+  const msg = query.message
+  const userId = query.from.id
+  if (!msg) {
+    await answerCallbackQuery(env, query.id)
+    return
+  }
+
+  const chatId = msg.chat.id
+  const messageId = msg.message_id
+
+  if (data === 'open_login') {
+    await answerCallbackQuery(env, query.id)
+    const bot = await getBotIdentity(env)
+    await editMessageText(env, chatId, messageId, '点击下方按钮完成登录：', {
+      replyMarkup: buildLoginMarkup(env, bot.username, bot.id),
+    })
+    return
+  }
+
+  if (data === 'open_settings') {
+    await answerCallbackQuery(env, query.id)
+    const prefs = await getUserPrefs(env.BOT_DB, userId)
+    await editMessageText(env, chatId, messageId, buildSettingsText(prefs), {
+      replyMarkup: buildSettingsMarkup(prefs),
+      parseMode: 'HTML',
+    })
+    return
+  }
+
+  if (data.startsWith('pref|')) {
+    const [, rStr, jpStr] = data.split('|')
+    const prefs: DownloadPrefs = {
+      resampled: rStr === '1',
+      jpTitle: jpStr === '1',
+    }
+    await setUserPrefs(env.BOT_DB, userId, prefs)
+    await answerCallbackQuery(env, query.id, `已保存：${formatPrefsLabel(prefs)}`)
+    await editMessageText(env, chatId, messageId, buildSettingsText(prefs), {
+      replyMarkup: buildSettingsMarkup(prefs),
+      parseMode: 'HTML',
+    })
+    return
+  }
+
+  if (data === 'reset_apikey') {
+    await answerCallbackQuery(env, query.id)
+    const currentKey = await getUserApiKey(env.BOT_DB, userId)
+    if (!currentKey) {
+      await editMessageText(env, chatId, messageId, '请先使用 /login 授权后再重置 API Key')
+      return
+    }
+    try {
+      const res = await resetApiKey(env, currentKey)
+      if (!res.api_key) throw new Error('服务端未返回新 API Key')
+      await setUserApiKey(env.BOT_DB, userId, res.api_key)
+      await editMessageText(
+        env,
+        chatId,
+        messageId,
+        `✅ 重置成功\n🔑 新 API Key：<code>${escapeHtml(res.api_key)}</code>`,
+        { parseMode: 'HTML' }
+      )
+    } catch (err) {
+      await editMessageText(
+        env,
+        chatId,
+        messageId,
+        `❌ 重置失败：${err instanceof Error ? err.message : '未知错误'}`
+      )
+    }
+    return
+  }
+
+  // Instant Original / Resampled & JP / EN variant switch (zero GP cost!)
+  if (data.startsWith('var|')) {
+    const [, gid, token, rStr, jpStr] = data.split('|')
+    const saved = await getSavedArchiveLink(env.BOT_DB, userId, gid, token)
+    if (!saved?.archive_url) {
+      await answerCallbackQuery(env, query.id, '链接记录已过期，请点击重新解析')
+      return
+    }
+    const prefs: DownloadPrefs = {
+      resampled: rStr === '1',
+      jpTitle: jpStr === '1',
+    }
+    await answerCallbackQuery(env, query.id, `已切换：${formatPrefsLabel(prefs)}`)
+    const baseCaption = stripStatusFooter(msg.caption || '')
+    const cacheTag = saved.cached ? '（缓存）' : ''
+    const gpTag =
+      !saved.cached && typeof saved.gp_cost === 'number' ? ` · 消耗 ${saved.gp_cost} GP` : ''
+    const nextCaption =
+      `${baseCaption}\n\n✅ 下载链接获取成功${cacheTag}${gpTag}\n` +
+      `📦 当前版本：<b>${formatPrefsLabel(prefs)}</b>`
+
+    await editMessageCaption(env, chatId, messageId, nextCaption, {
+      parseMode: 'HTML',
+      replyMarkup: buildDownloadResultMarkup(gid, token, saved.archive_url, prefs),
+    })
+    return
+  }
+
+  // Download parse request
+  if (data.startsWith('dl|') || data.startsWith('download|')) {
+    await answerCallbackQuery(env, query.id)
+    const parts = data.split('|')
+    const gid = parts[1]
+    const token = parts[2]
+    const force = parts[3] === 'force'
+
+    const apiKey = await getUserApiKey(env.BOT_DB, userId)
+    if (!apiKey) {
+      await replyNeedLogin(env, chatId, msg.chat.type, '⚠️ 请先登录后再获取下载链接')
+      return
+    }
+
+    const baseCaption = stripStatusFooter(msg.caption || '')
+    await editMessageCaption(
+      env,
+      chatId,
+      messageId,
+      `${baseCaption}\n\n⏳ 正在获取下载链接，请稍等...`,
+      { parseMode: 'HTML' }
+    )
+
+    try {
+      const result = await parseGallery(env, apiKey, gid, token, force)
+      if (!result.archive_url) {
+        throw new Error(result.error || '服务端未返回下载链接')
+      }
+
+      const prefs = await getUserPrefs(env.BOT_DB, userId)
+      await saveArchiveLink(
+        env.BOT_DB,
+        userId,
+        gid,
+        token,
+        result.archive_url,
+        Boolean(result.cached),
+        result.gp_cost
+      )
+
+      const cacheTag = result.cached ? '（缓存）' : ''
+      const gpTag =
+        !result.cached && typeof result.gp_cost === 'number' ? ` · 消耗 ${result.gp_cost} GP` : ''
+      const nextCaption =
+        `${baseCaption}\n\n✅ 下载链接获取成功${cacheTag}${gpTag}\n` +
+        `📦 当前版本：<b>${formatPrefsLabel(prefs)}</b>`
+
+      await editMessageCaption(env, chatId, messageId, nextCaption, {
+        parseMode: 'HTML',
+        replyMarkup: buildDownloadResultMarkup(gid, token, result.archive_url, prefs),
+      })
+    } catch (err) {
+      const errText = err instanceof Error ? err.message : '解析失败'
+      await editMessageCaption(
+        env,
+        chatId,
+        messageId,
+        `${baseCaption}\n\n❌ 下载链接获取失败：${escapeHtml(errText)}`,
+        {
+          parseMode: 'HTML',
+          replyMarkup: {
+            inline_keyboard: [
+              [
+                { text: '🌐 跳转画廊', url: `https://e-hentai.org/g/${gid}/${token}/` },
+                { text: '🔄 重试下载', callback_data: `dl|${gid}|${token}` },
+              ],
+            ],
+          },
+        }
+      )
+    }
+  }
+}
+
+async function handleInlineQuery(env: Env, iq: TgInlineQuery) {
+  const query = (iq.query || '').trim()
+  const bot = await getBotIdentity(env)
+
+  if (!query) {
+    await tgCall(env, 'answerInlineQuery', {
+      inline_query_id: iq.id,
+      button: { text: '到 Bot 查看更多信息', start_parameter: 'start' },
+      results: [
+        {
+          type: 'article',
+          id: crypto.randomUUID(),
+          title: '请输入 eh/ex 画廊链接以获取预览',
+          input_message_content: { message_text: '请输入 E-Hentai / ExHentai 画廊链接' },
+        },
+      ],
+    })
+    return
+  }
+
+  const galleryMatch = query.replace(/\/+$/, '').match(GALLERY_URL_RE)
+  const sampleMatch = query.replace(/\/+$/, '').match(SAMPLE_URL_RE)
+  if (!galleryMatch && !sampleMatch) {
+    await tgCall(env, 'answerInlineQuery', {
+      inline_query_id: iq.id,
+      results: [
+        {
+          type: 'article',
+          id: crypto.randomUUID(),
+          title: '链接格式错误',
+          input_message_content: { message_text: '请输入合法的 /g/ 或 /s/ 页面链接' },
+        },
+      ],
+    })
+    return
+  }
+
+  try {
+    let gid = ''
+    let token = ''
+    let galleryUrl = query
+    let sampleThumb: string | null = null
+
+    if (galleryMatch) {
+      gid = galleryMatch[1]
+      token = galleryMatch[2]
+    } else if (sampleMatch) {
+      const resolved = await resolveSampleToGallery(env, sampleMatch[0])
+      gid = resolved.gid
+      token = resolved.token
+      galleryUrl = resolved.galleryUrl
+      sampleThumb = resolved.thumb
+    }
+
+    const info = await getGalleryInfo(env, gid, token)
+    const photoUrl = sampleThumb || info.thumb
+    const resultId = crypto.randomUUID()
+    const replyMarkup: InlineKeyboardMarkup = {
+      inline_keyboard: [
+        [
+          { text: '🌐 跳转画廊', url: galleryUrl },
+          { text: '🤖 在 Bot 中打开', url: `https://t.me/${bot.username}?start=${gid}_${token}` },
+        ],
+      ],
+    }
+
+    if (info.isH) {
+      await saveInlineSpoiler(env.BOT_DB, resultId, photoUrl, info.captionHtml, replyMarkup)
+    }
+
+    await tgCall(env, 'answerInlineQuery', {
+      inline_query_id: iq.id,
+      cache_time: 0,
+      results: [
+        {
+          type: 'photo',
+          id: resultId,
+          photo_url: photoUrl,
+          thumbnail_url: photoUrl,
+          title: info.title || '画廊预览',
+          caption: info.captionHtml,
+          reply_markup: replyMarkup,
+          parse_mode: 'HTML',
+        },
+      ],
+    })
+  } catch {
+    await tgCall(env, 'answerInlineQuery', {
+      inline_query_id: iq.id,
+      cache_time: 0,
+      results: [
+        {
+          type: 'article',
+          id: crypto.randomUUID(),
+          title: '获取画廊信息失败',
+          input_message_content: { message_text: '获取画廊信息失败，请检查链接或稍后再试' },
+        },
+      ],
+    })
+  }
+}
+
+async function handleChosenInlineResult(env: Env, chosen: TgChosenInlineResult) {
+  if (!chosen.inline_message_id) return
+  const data = await popInlineSpoiler(env.BOT_DB, chosen.result_id)
+  if (!data) return
+
+  try {
+    await tgCall(env, 'editMessageMedia', {
+      inline_message_id: chosen.inline_message_id,
+      media: {
+        type: 'photo',
+        media: data.photoUrl,
+        caption: data.caption,
+        parse_mode: 'HTML',
+        has_spoiler: true,
+      },
+      reply_markup: data.replyMarkup,
+    })
+  } catch {
+    // ignore if message cannot be edited
+  }
+}
+
+export async function processTelegramUpdate(env: Env, update: TgUpdate): Promise<void> {
+  if (update.message) {
+    await handleMessage(env, update.message)
+  } else if (update.callback_query) {
+    await handleCallbackQuery(env, update.callback_query)
+  } else if (update.inline_query) {
+    await handleInlineQuery(env, update.inline_query)
+  } else if (update.chosen_inline_result) {
+    await handleChosenInlineResult(env, update.chosen_inline_result)
+  }
+}

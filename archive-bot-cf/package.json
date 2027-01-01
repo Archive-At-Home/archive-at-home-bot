@@ -1,0 +1,17 @@
+{
+  "name": "archive-at-home-bot-cf",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc --noEmit",
+    "build-tags": "node scripts/build-tag-chunks.mjs"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250617.0",
+    "typescript": "^5.8.3",
+    "wrangler": "^4.20.0"
+  }
+}
