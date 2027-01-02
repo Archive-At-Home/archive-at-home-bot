@@ -230,6 +230,32 @@ export async function fetchProxiedImage(env: Env, imgUrl: string): Promise<Respo
   return null
 }
 
+async function checkAnyRelayHealthy(env: Env, relayOrigins: string[]): Promise<boolean> {
+  if (!relayOrigins.length) return false
+  const proxySecret = (env.EH_API_PROXY_SECRET || '').trim()
+  for (const origin of relayOrigins) {
+    const headers: Record<string, string> = {}
+    if (proxySecret) headers['X-Proxy-Secret'] = proxySecret
+    try {
+      const res = await fetchWithTimeout(`${origin}/`, { method: 'GET', headers }, 2500)
+      const ctype = (res.headers.get('content-type') || '').toLowerCase()
+      if (res.ok && ctype.includes('application/json')) {
+        return true
+      }
+    } catch {
+      // try next relay
+    }
+  }
+  return false
+}
+
+function extractSampleImgUrl(page: string): string | null {
+  const tagMatch = page.match(/<img\b[^>]*\bid=["']img["'][^>]*>/i)
+  if (!tagMatch) return null
+  const srcMatch = tagMatch[0].match(/\bsrc=["']([^"']+)["']/i)
+  return srcMatch?.[1] ? srcMatch[1].replace(/&amp;/g, '&').trim() : null
+}
+
 async function wrapSampleThumb(
   env: Env,
   rawImgUrl: string | null,
@@ -279,7 +305,7 @@ export async function resolveSampleToGallery(
         4500
       )
       const ctype = (res.headers.get('content-type') || '').toLowerCase()
-      // 若小鸡本身返回了 JSON（包括 404/502 上游地区限制），说明小鸡在线，/img 仍可用
+      // 若小鸡本身返回了 JSON（包括 404/424/451 上游地区限制），说明小鸡在线，/img 仍可用
       if (ctype.includes('application/json')) {
         anyRelayResponded = true
       }
@@ -306,7 +332,7 @@ export async function resolveSampleToGallery(
     }
   }
 
-  const relayReachable = relayOrigins.length === 0 ? false : anyRelayResponded
+  let relayReachable = relayOrigins.length === 0 ? false : anyRelayResponded
 
   // 2. 故障转移：借道主控在线节点 WebSocket 代抓 ~4 KB /s/ HTML（节点绝不拉图，图仍由小鸡 /img 拉取转码）
   const apiBase = (env.API_BASE || '').trim().replace(/\/+$/, '')
@@ -328,14 +354,25 @@ export async function resolveSampleToGallery(
       if (res.ok) {
         const data = (await res.json()) as {
           ok?: boolean
+          node_id?: string
           gallery_url?: string
           gid?: string
           token?: string
           img_url?: string | null
         }
         if (data?.ok && data.gid && data.token) {
+          // 若反代 /sample 因代理层改写 502 等原因未能从响应头判断存活，补一次轻探针确认 /img 反代可用
+          if (!relayReachable && data.img_url && relayOrigins.length > 0 && !env.PHOTO_PROXY_URL?.trim()) {
+            relayReachable = await checkAnyRelayHealthy(env, relayOrigins)
+          }
           // 即使小鸡因地区 451 抓不到 /s/ HTML，只要小鸡本身在线，仍由小鸡 /img 拉 H@H 图转 JPEG
           const thumb = await wrapSampleThumb(env, data.img_url || null, workerOrigin, relayReachable)
+          console.log('[sample] resolved via node', {
+            nodeId: data.node_id || 'unknown',
+            hasImg: Boolean(data.img_url),
+            relayReachable,
+            thumbWrapped: Boolean(thumb),
+          })
           return {
             galleryUrl: data.gallery_url || `https://e-hentai.org/g/${data.gid}/${data.token}/`,
             gid: data.gid,
@@ -390,8 +427,10 @@ export async function resolveSampleToGallery(
 
   const gid = match[1]
   const token = match[2]
-  const imgMatch = page.match(/id="img"[^>]*\ssrc="([^"]+)"/i)
-  const rawImgUrl = imgMatch?.[1] ? imgMatch[1].replace(/&amp;/g, '&') : null
+  const rawImgUrl = extractSampleImgUrl(page)
+  if (!relayReachable && rawImgUrl && relayOrigins.length > 0 && !env.PHOTO_PROXY_URL?.trim()) {
+    relayReachable = await checkAnyRelayHealthy(env, relayOrigins)
+  }
   const thumb = await wrapSampleThumb(env, rawImgUrl, workerOrigin, relayReachable)
 
   return {
