@@ -165,32 +165,44 @@ export async function getSavedArchiveLink(
     .first()
 }
 
+export interface InlinePendingUpdate {
+  photoUrl: string
+  caption: string
+  replyMarkup: InlineKeyboardMarkup
+  isH: boolean
+  sampleUrl?: string | null
+}
+
 export async function saveInlineSpoiler(
   db: D1Database,
   resultId: string,
   photoUrl: string,
   caption: string,
-  replyMarkup: InlineKeyboardMarkup
+  replyMarkup: InlineKeyboardMarkup,
+  isH = true,
+  sampleUrl?: string | null
 ): Promise<void> {
   await ensureSchema(db)
   const now = Math.floor(Date.now() / 1000)
+  const payload = JSON.stringify({
+    __v: 2,
+    replyMarkup,
+    isH,
+    sampleUrl: sampleUrl || null,
+  })
   await db
     .prepare(
       `INSERT OR REPLACE INTO bot_inline_spoilers (result_id, photo_url, caption, reply_markup_json, created_at)
        VALUES (?, ?, ?, ?, ?)`
     )
-    .bind(resultId, photoUrl, caption, JSON.stringify(replyMarkup), now)
+    .bind(resultId, photoUrl, caption, payload, now)
     .run()
 }
 
 export async function popInlineSpoiler(
   db: D1Database,
   resultId: string
-): Promise<{
-  photoUrl: string
-  caption: string
-  replyMarkup: InlineKeyboardMarkup
-} | null> {
+): Promise<InlinePendingUpdate | null> {
   await ensureSchema(db)
   const row = await db
     .prepare('SELECT photo_url, caption, reply_markup_json FROM bot_inline_spoilers WHERE result_id = ?')
@@ -203,9 +215,25 @@ export async function popInlineSpoiler(
     .bind(resultId, Math.floor(Date.now() / 1000) - 3600)
     .run()
 
+  const parsed = JSON.parse(row.reply_markup_json) as
+    | ({ __v: 2; replyMarkup: InlineKeyboardMarkup; isH?: boolean; sampleUrl?: string | null })
+    | InlineKeyboardMarkup
+
+  if ('__v' in parsed && parsed.__v === 2) {
+    return {
+      photoUrl: row.photo_url,
+      caption: row.caption,
+      replyMarkup: parsed.replyMarkup,
+      isH: parsed.isH !== false,
+      sampleUrl: parsed.sampleUrl || null,
+    }
+  }
+
   return {
     photoUrl: row.photo_url,
     caption: row.caption,
-    replyMarkup: JSON.parse(row.reply_markup_json) as InlineKeyboardMarkup,
+    replyMarkup: parsed as InlineKeyboardMarkup,
+    isH: true,
+    sampleUrl: null,
   }
 }

@@ -1,7 +1,14 @@
 import type { Env } from './types'
 
-export const GALLERY_URL_RE = /https:\/\/e[-x]hentai\.org\/g\/(\d+)\/([0-9a-f]{10})/i
-export const SAMPLE_URL_RE = /https:\/\/e[-x]hentai\.org\/s\/[0-9a-f]{10}\/\d+-\d+/i
+export const GALLERY_URL_RE = /(?:https?:\/\/)?(?:www\.)?e[-x]hentai\.org\/g\/(\d+)\/([0-9a-f]{10})/i
+export const SAMPLE_URL_RE = /(?:https?:\/\/)?(?:www\.)?e[-x]hentai\.org\/s\/([0-9a-f]{10})\/(\d+)-(\d+)/i
+
+export function normalizeEhUrl(raw: string): string {
+  const cleaned = String(raw || '').trim()
+  if (!cleaned) return cleaned
+  const withScheme = /^https?:\/\//i.test(cleaned) ? cleaned : `https://${cleaned}`
+  return withScheme.replace(/^http:\/\//i, 'https://').replace(/^(https:\/\/)www\./i, '$1')
+}
 
 const NS_LABELS: Record<string, string> = {
   language: '语言',
@@ -273,9 +280,88 @@ async function wrapSampleThumb(
   return null
 }
 
+export async function resolveSampleTokenViaGToken(
+  env: Env,
+  sampleUrl: string
+): Promise<
+  | { ok: true; gid: string; token: string; galleryUrl: string }
+  | { ok: false; invalidPage: boolean; error: string }
+> {
+  const normalized = normalizeEhUrl(sampleUrl)
+  const m = normalized.match(SAMPLE_URL_RE)
+  if (!m) {
+    return { ok: false, invalidPage: true, error: 'invalid sample url' }
+  }
+  const ptoken = m[1]
+  const gid = m[2]
+  const page = Number.parseInt(m[3], 10)
+  if (!Number.isFinite(page) || page <= 0) {
+    return { ok: false, invalidPage: true, error: 'invalid sample page number' }
+  }
+
+  const payload = JSON.stringify({
+    method: 'gtoken',
+    pagelist: [[Number(gid), ptoken, page]],
+  })
+
+  const proxyUrls = String(env.EH_API_PROXY_URLS || '')
+    .split(/[\s,;]+/)
+    .map((s) => s.trim())
+    .filter((s) => /^https?:\/\//i.test(s))
+  const endpoints = [...proxyUrls, 'https://api.e-hentai.org/api.php']
+  const proxySecret = (env.EH_API_PROXY_SECRET || '').trim()
+
+  let lastErr = 'gtoken unreachable'
+  for (const endpoint of endpoints) {
+    const isProxy = endpoint !== 'https://api.e-hentai.org/api.php'
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+    if (isProxy && proxySecret) headers['X-Proxy-Secret'] = proxySecret
+    try {
+      const res = await fetchWithTimeout(
+        endpoint,
+        { method: 'POST', headers, body: payload },
+        isProxy ? 3500 : 4000
+      )
+      if (!res.ok) {
+        lastErr = `gtoken HTTP ${res.status}`
+        continue
+      }
+      const text = await res.text()
+      let json: { tokenlist?: Array<{ gid?: number; token?: string; error?: string }>; error?: string }
+      try {
+        json = JSON.parse(text)
+      } catch {
+        lastErr = 'gtoken non-JSON response'
+        continue
+      }
+      if (json.error) {
+        lastErr = json.error
+        continue
+      }
+      const item = json.tokenlist?.[0]
+      if (item?.token) {
+        return {
+          ok: true,
+          gid,
+          token: item.token,
+          galleryUrl: `https://e-hentai.org/g/${gid}/${item.token}/`,
+        }
+      }
+      if (item?.error) {
+        return { ok: false, invalidPage: true, error: item.error }
+      }
+      lastErr = 'empty tokenlist'
+    } catch (err) {
+      lastErr = err instanceof Error ? err.message : String(err)
+    }
+  }
+
+  return { ok: false, invalidPage: false, error: lastErr }
+}
+
 export async function resolveSampleToGallery(
   env: Env,
-  sampleUrl: string,
+  rawSampleUrl: string,
   workerOrigin?: string
 ): Promise<{
   galleryUrl: string
@@ -284,93 +370,59 @@ export async function resolveSampleToGallery(
   thumb: string | null
   thumbDegraded: boolean
 }> {
+  const sampleUrl = normalizeEhUrl(rawSampleUrl)
   const cookie = (env.EH_COOKIE || '').trim()
   const relayOrigins = parseRelayOrigins(env)
   const proxySecret = (env.EH_API_PROXY_SECRET || '').trim()
 
   let anyRelayResponded = false
+  let explicitInvalidPage = false
 
-  // 1. 优先通过自建小鸡反代池抓取 /s/ 页面（带短超时，小鸡离线时快速降级）
-  for (const origin of relayOrigins) {
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' }
-    if (proxySecret) headers['X-Proxy-Secret'] = proxySecret
-    try {
-      const res = await fetchWithTimeout(
-        `${origin}/sample`,
-        {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({ url: sampleUrl, ...(cookie ? { cookie } : {}) }),
-        },
-        4500
-      )
-      const ctype = (res.headers.get('content-type') || '').toLowerCase()
-      // 若小鸡本身返回了 JSON（包括 404/424/451 上游地区限制），说明小鸡在线，/img 仍可用
-      if (ctype.includes('application/json')) {
-        anyRelayResponded = true
-      }
-      if (!res.ok) continue
-      const data = (await res.json()) as {
-        ok?: boolean
-        gallery_url?: string
-        gid?: string
-        token?: string
-        img_url?: string | null
-      }
-      if (data?.ok && data.gid && data.token) {
-        const thumb = await wrapSampleThumb(env, data.img_url || null, workerOrigin, true)
-        return {
-          galleryUrl: data.gallery_url || `https://e-hentai.org/g/${data.gid}/${data.token}/`,
-          gid: data.gid,
-          token: data.token,
-          thumb,
-          thumbDegraded: Boolean(data.img_url && !thumb),
-        }
-      }
-    } catch {
-      // 小鸡离线或超时，继续尝试下一反代或降级兜底
-    }
-  }
-
-  let relayReachable = relayOrigins.length === 0 ? false : anyRelayResponded
-
-  // 2. 故障转移：借道主控在线节点 WebSocket 代抓 ~4 KB /s/ HTML（节点绝不拉图，图仍由小鸡 /img 拉取转码）
+  // 1. 优先并行：借道主控在线节点 WebSocket 代抓 ~4 KB /s/ HTML + 轻量探测小鸡 /img 存活
+  //    （省去英国小鸡必 451 的串行等待，且节点绝不拉图，图仍由小鸡 /img 拉取转码）
   const apiBase = (env.API_BASE || '').trim().replace(/\/+$/, '')
   const adminToken = (env.ADMIN_TOKEN || '').trim()
   if (apiBase && adminToken) {
     try {
-      const res = await fetchWithTimeout(
-        `${apiBase}/api/v1/admin/sample-query`,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${adminToken}`,
+      const [nodeRes, relayHealthy] = await Promise.all([
+        fetchWithTimeout(
+          `${apiBase}/api/v1/admin/sample-query`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${adminToken}`,
+            },
+            body: JSON.stringify({ url: sampleUrl }),
           },
-          body: JSON.stringify({ url: sampleUrl }),
-        },
-        7500
-      )
-      if (res.ok) {
-        const data = (await res.json()) as {
+          7500
+        ).catch(() => null),
+        relayOrigins.length > 0 && !env.PHOTO_PROXY_URL?.trim()
+          ? checkAnyRelayHealthy(env, relayOrigins)
+          : Promise.resolve(false),
+      ])
+
+      if (relayHealthy) {
+        anyRelayResponded = true
+      }
+
+      if (nodeRes) {
+        const data = (await nodeRes.json().catch(() => null)) as {
           ok?: boolean
           node_id?: string
           gallery_url?: string
           gid?: string
           token?: string
           img_url?: string | null
-        }
-        if (data?.ok && data.gid && data.token) {
-          // 若反代 /sample 因代理层改写 502 等原因未能从响应头判断存活，补一次轻探针确认 /img 反代可用
-          if (!relayReachable && data.img_url && relayOrigins.length > 0 && !env.PHOTO_PROXY_URL?.trim()) {
-            relayReachable = await checkAnyRelayHealthy(env, relayOrigins)
-          }
-          // 即使小鸡因地区 451 抓不到 /s/ HTML，只要小鸡本身在线，仍由小鸡 /img 拉 H@H 图转 JPEG
-          const thumb = await wrapSampleThumb(env, data.img_url || null, workerOrigin, relayReachable)
+          error?: string
+        } | null
+
+        if (nodeRes.ok && data?.ok && data.gid && data.token) {
+          const thumb = await wrapSampleThumb(env, data.img_url || null, workerOrigin, relayHealthy)
           console.log('[sample] resolved via node', {
             nodeId: data.node_id || 'unknown',
             hasImg: Boolean(data.img_url),
-            relayReachable,
+            relayReachable: relayHealthy,
             thumbWrapped: Boolean(thumb),
           })
           return {
@@ -381,13 +433,85 @@ export async function resolveSampleToGallery(
             thumbDegraded: Boolean(data.img_url && !thumb),
           }
         }
+
+        if (data?.error && /invalid page|invalid sample url/i.test(data.error)) {
+          explicitInvalidPage = true
+        }
       }
     } catch {
-      // fall through to direct CF
+      // fall through
     }
   }
 
-  // 3. 兜底直连（CF 边缘节点尝试抓取 /s/ 页面）
+  // 2. 故障转移：通过自建小鸡反代池抓取 /s/ 页面（非英国反代或配置了 EH_COOKIE 时可直接成功）
+  if (!explicitInvalidPage || Boolean(cookie)) {
+    for (const origin of relayOrigins) {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+      if (proxySecret) headers['X-Proxy-Secret'] = proxySecret
+      try {
+        const res = await fetchWithTimeout(
+          `${origin}/sample`,
+          {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ url: sampleUrl, ...(cookie ? { cookie } : {}) }),
+          },
+          4000
+        )
+        const ctype = (res.headers.get('content-type') || '').toLowerCase()
+        if (ctype.includes('application/json')) {
+          anyRelayResponded = true
+        }
+        if (!res.ok) continue
+        const data = (await res.json()) as {
+          ok?: boolean
+          gallery_url?: string
+          gid?: string
+          token?: string
+          img_url?: string | null
+        }
+        if (data?.ok && data.gid && data.token) {
+          const thumb = await wrapSampleThumb(env, data.img_url || null, workerOrigin, true)
+          return {
+            galleryUrl: data.gallery_url || `https://e-hentai.org/g/${data.gid}/${data.token}/`,
+            gid: data.gid,
+            token: data.token,
+            thumb,
+            thumbDegraded: Boolean(data.img_url && !thumb),
+          }
+        }
+      } catch {
+        // try next relay
+      }
+    }
+  }
+
+  // 3. 封面保底：即使所有节点离线或小鸡地区受限，仍通过 gtoken API 解析画廊 gid/token，确保能返回封面 + 归档入口
+  if (!explicitInvalidPage) {
+    const gt = await resolveSampleTokenViaGToken(env, sampleUrl)
+    if (gt.ok) {
+      console.log('[sample] fallback via gtoken (cover only)', { gid: gt.gid })
+      return {
+        galleryUrl: gt.galleryUrl,
+        gid: gt.gid,
+        token: gt.token,
+        thumb: null,
+        thumbDegraded: true,
+      }
+    }
+    if (gt.invalidPage) {
+      explicitInvalidPage = true
+    }
+  }
+
+  // 若表站节点与 gtoken 均明确返回 Invalid page（常见于里站专属画廊或无效链接），直接给出准确提示，绝不误报“业务降级”
+  if (explicitInvalidPage) {
+    throw new EhRelayDegradedError('invalid_sample_or_ex_only', false)
+  }
+
+  const relayReachable = relayOrigins.length === 0 ? false : anyRelayResponded
+
+  // 4. 兜底直连（CF 边缘节点尝试抓取 /s/ 页面）
   const useEx = Boolean(cookie)
   const targetUrl = useEx
     ? sampleUrl.replace('e-hentai.org', 'exhentai.org')
@@ -417,7 +541,6 @@ export async function resolveSampleToGallery(
 
   const match = page.match(GALLERY_URL_RE)
   if (!match) {
-    // 若明确是无效页面，而非反代宕机/IP拦截
     const isInvalidPage = /invalid page/i.test(page)
     throw new EhRelayDegradedError(
       isInvalidPage ? '无效的单页链接' : '未在 /s/ 页面中找到画廊链接',
@@ -428,17 +551,19 @@ export async function resolveSampleToGallery(
   const gid = match[1]
   const token = match[2]
   const rawImgUrl = extractSampleImgUrl(page)
-  if (!relayReachable && rawImgUrl && relayOrigins.length > 0 && !env.PHOTO_PROXY_URL?.trim()) {
-    relayReachable = await checkAnyRelayHealthy(env, relayOrigins)
-  }
-  const thumb = await wrapSampleThumb(env, rawImgUrl, workerOrigin, relayReachable)
+  const finalRelayReachable =
+    relayReachable ||
+    (Boolean(rawImgUrl) && relayOrigins.length > 0 && !env.PHOTO_PROXY_URL?.trim()
+      ? await checkAnyRelayHealthy(env, relayOrigins)
+      : false)
+  const thumb = await wrapSampleThumb(env, rawImgUrl, workerOrigin, finalRelayReachable)
 
   return {
     galleryUrl: `https://e-hentai.org/g/${gid}/${token}/`,
     gid,
     token,
     thumb,
-    thumbDegraded: !relayReachable && !env.PHOTO_PROXY_URL?.trim(),
+    thumbDegraded: !finalRelayReachable && !env.PHOTO_PROXY_URL?.trim(),
   }
 }
 

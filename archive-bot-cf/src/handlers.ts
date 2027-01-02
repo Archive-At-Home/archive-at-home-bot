@@ -24,7 +24,9 @@ import {
   SAMPLE_URL_RE,
   escapeHtml,
   getGalleryInfo,
+  normalizeEhUrl,
   resolveSampleToGallery,
+  resolveSampleTokenViaGToken,
 } from './ehentai'
 import {
   TelegramApiError,
@@ -334,9 +336,24 @@ async function replyGalleryInfo(
   }
 }
 
+function extractSearchableUrlText(msg: TgMessage): string {
+  const parts: string[] = []
+  if (msg.text) parts.push(msg.text)
+  if (msg.caption) parts.push(msg.caption)
+  for (const ent of [...(msg.entities || []), ...(msg.caption_entities || [])]) {
+    if (ent?.url) parts.push(ent.url)
+  }
+  return parts.join('\n').trim()
+}
+
 async function handleMessage(env: Env, msg: TgMessage, workerOrigin?: string) {
+  if (!msg.from) return
+  // 忽略用户通过内联模式在本 Bot 私聊发出的结果卡片，避免重复触发解析
+  if (msg.via_bot) return
+
   const text = (msg.text || '').trim()
-  if (!text || !msg.from) return
+  const searchableText = extractSearchableUrlText(msg)
+  if (!searchableText) return
 
   const chatId = msg.chat.id
   const chatType = msg.chat.type
@@ -550,14 +567,14 @@ async function handleMessage(env: Env, msg: TgMessage, workerOrigin?: string) {
     return
   }
 
-  // Gallery URL detection
-  const galleryMatch = text.match(GALLERY_URL_RE)
+  // Gallery URL detection (支持 text、caption 及 text_link 实体，兼容 http:// 与无协议头)
+  const galleryMatch = searchableText.match(GALLERY_URL_RE)
   if (galleryMatch) {
     await replyGalleryInfo(
       env,
       chatId,
       chatType,
-      galleryMatch[0],
+      normalizeEhUrl(galleryMatch[0]),
       galleryMatch[1],
       galleryMatch[2],
       msg.message_id
@@ -566,10 +583,10 @@ async function handleMessage(env: Env, msg: TgMessage, workerOrigin?: string) {
   }
 
   // Sample URL (/s/...) detection
-  const sampleMatch = text.match(SAMPLE_URL_RE)
+  const sampleMatch = searchableText.match(SAMPLE_URL_RE)
   if (sampleMatch) {
     try {
-      const resolved = await resolveSampleToGallery(env, sampleMatch[0], workerOrigin)
+      const resolved = await resolveSampleToGallery(env, normalizeEhUrl(sampleMatch[0]), workerOrigin)
       await replyGalleryInfo(
         env,
         chatId,
@@ -588,10 +605,19 @@ async function handleMessage(env: Env, msg: TgMessage, workerOrigin?: string) {
         chatId,
         isDegraded
           ? `${DEGRADED_BANNER}\n请改发画廊主页链接（/g/...）直接发起归档解析。`
-          : '❌ 样本页解析失败，请检查链接或稍后再试',
+          : '❌ 无法从表站解析该单页链接（可能为里站专属画廊或页面无效）。\n请直接发送该画廊主页链接（/g/...）即可正常预览和归档下载。',
         { replyToMessageId: msg.message_id }
       )
     }
+    return
+  }
+
+  if (chatType === 'private') {
+    console.log('[bot] ignored private msg', {
+      hasText: Boolean(msg.text),
+      hasCaption: Boolean(msg.caption),
+      entitiesCount: (msg.entities?.length || 0) + (msg.caption_entities?.length || 0),
+    })
   }
 }
 
@@ -812,20 +838,35 @@ async function handleInlineQuery(env: Env, iq: TgInlineQuery, workerOrigin?: str
   try {
     let gid = ''
     let token = ''
-    let galleryUrl = query
-    let sampleThumb: string | null = null
+    let galleryUrl = normalizeEhUrl(query)
+    let sampleUrlForUpgrade: string | null = null
     let thumbDegraded = false
 
     if (galleryMatch) {
       gid = galleryMatch[1]
       token = galleryMatch[2]
+      galleryUrl = normalizeEhUrl(galleryMatch[0])
     } else if (sampleMatch) {
-      const resolved = await resolveSampleToGallery(env, sampleMatch[0], workerOrigin)
-      gid = resolved.gid
-      token = resolved.token
-      galleryUrl = resolved.galleryUrl
-      sampleThumb = resolved.thumb
-      thumbDegraded = resolved.thumbDegraded
+      const normalizedSample = normalizeEhUrl(sampleMatch[0])
+      // 两阶段极速内联：先用 gtoken (~80ms) 拿 gid/token 并立即返回画廊封面，
+      // 用户点击发送后再于 chosen_inline_result 异步替换为 /s/ 详情页原图（零内联等待！）
+      const gt = await resolveSampleTokenViaGToken(env, normalizedSample)
+      if (gt.ok) {
+        gid = gt.gid
+        token = gt.token
+        galleryUrl = gt.galleryUrl
+        sampleUrlForUpgrade = normalizedSample
+      } else if (gt.invalidPage && !(env.EH_COOKIE || '').trim()) {
+        throw new EhRelayDegradedError('invalid_sample_or_ex_only', false)
+      } else {
+        // gtoken 不可用或配置了里站 Cookie 时回退完整样本解析
+        const resolved = await resolveSampleToGallery(env, normalizedSample, workerOrigin)
+        gid = resolved.gid
+        token = resolved.token
+        galleryUrl = resolved.galleryUrl
+        sampleUrlForUpgrade = resolved.thumb ? normalizedSample : null
+        thumbDegraded = resolved.thumbDegraded
+      }
     }
 
     const replyMarkup: InlineKeyboardMarkup = {
@@ -865,14 +906,23 @@ async function handleInlineQuery(env: Env, iq: TgInlineQuery, workerOrigin?: str
       throw err
     }
 
-    const photoUrl = sampleThumb || info.thumb
+    // 阶段 1 固定立即返回轻快的画廊封面图，彻底避免 Telegram 内联卡在拉取 H@H 大图上
+    const coverUrl = info.thumb
     const captionHtml = thumbDegraded
       ? `${DEGRADED_BANNER}（已回退画廊封面）\n\n${info.captionHtml}`
       : info.captionHtml
     const resultId = crypto.randomUUID()
 
-    if (info.isH) {
-      await saveInlineSpoiler(env.BOT_DB, resultId, photoUrl, captionHtml, replyMarkup)
+    if (info.isH || sampleUrlForUpgrade) {
+      await saveInlineSpoiler(
+        env.BOT_DB,
+        resultId,
+        coverUrl,
+        captionHtml,
+        replyMarkup,
+        info.isH,
+        sampleUrlForUpgrade
+      )
     }
 
     await tgCall(env, 'answerInlineQuery', {
@@ -882,8 +932,8 @@ async function handleInlineQuery(env: Env, iq: TgInlineQuery, workerOrigin?: str
         {
           type: 'photo',
           id: resultId,
-          photo_url: photoUrl,
-          thumbnail_url: photoUrl,
+          photo_url: coverUrl,
+          thumbnail_url: coverUrl,
           title: info.title || '画廊预览',
           caption: captionHtml,
           reply_markup: replyMarkup,
@@ -893,6 +943,8 @@ async function handleInlineQuery(env: Env, iq: TgInlineQuery, workerOrigin?: str
     })
   } catch (err) {
     const isDegraded = err instanceof EhRelayDegradedError && err.degraded
+    const isExOnly =
+      err instanceof EhRelayDegradedError && !err.degraded && err.message === 'invalid_sample_or_ex_only'
     await tgCall(env, 'answerInlineQuery', {
       inline_query_id: iq.id,
       cache_time: 0,
@@ -900,14 +952,22 @@ async function handleInlineQuery(env: Env, iq: TgInlineQuery, workerOrigin?: str
         {
           type: 'article',
           id: crypto.randomUUID(),
-          title: isDegraded ? DEGRADED_BANNER : '获取画廊信息失败',
+          title: isDegraded
+            ? DEGRADED_BANNER
+            : isExOnly
+              ? '无法从表站解析该单页（里站画廊请发 /g/ 链接）'
+              : '获取画廊信息失败',
           description: isDegraded
             ? '请改发画廊主页链接（/g/...）直接发起归档解析'
-            : '请检查链接或稍后再试',
+            : isExOnly
+              ? '单页链接 /s/ 仅支持表站，请直接粘贴画廊主页 /g/ 链接'
+              : '请检查链接或稍后再试',
           input_message_content: {
             message_text: isDegraded
               ? `${DEGRADED_BANNER}\n请改发画廊主页链接（/g/...）直接发起归档解析。`
-              : '获取画廊信息失败，请检查链接或稍后再试',
+              : isExOnly
+                ? '❌ 无法从表站解析该单页链接（可能为里站专属画廊或页面无效），请改发画廊主页链接（/g/...）。'
+                : '获取画廊信息失败，请检查链接或稍后再试',
           },
         },
       ],
@@ -915,25 +975,61 @@ async function handleInlineQuery(env: Env, iq: TgInlineQuery, workerOrigin?: str
   }
 }
 
-async function handleChosenInlineResult(env: Env, chosen: TgChosenInlineResult) {
+async function handleChosenInlineResult(
+  env: Env,
+  chosen: TgChosenInlineResult,
+  workerOrigin?: string
+) {
   if (!chosen.inline_message_id) return
   const data = await popInlineSpoiler(env.BOT_DB, chosen.result_id)
   if (!data) return
 
-  try {
-    await tgCall(env, 'editMessageMedia', {
-      inline_message_id: chosen.inline_message_id,
-      media: {
-        type: 'photo',
-        media: data.photoUrl,
-        caption: data.caption,
-        parse_mode: 'HTML',
-        has_spoiler: true,
-      },
-      reply_markup: data.replyMarkup,
-    })
-  } catch {
-    // ignore if message cannot be edited
+  // 阶段 2：若为 /s/ 单页链接，异步调用节点 + 小鸡反代将已发出的封面替换为对应页详情图（并按需叠加剧透遮罩）
+  if (data.sampleUrl) {
+    let detailThumb: string | null = null
+    try {
+      const resolved = await resolveSampleToGallery(env, data.sampleUrl, workerOrigin)
+      detailThumb = resolved.thumb
+    } catch {
+      detailThumb = null
+    }
+
+    if (detailThumb) {
+      try {
+        await tgCall(env, 'editMessageMedia', {
+          inline_message_id: chosen.inline_message_id,
+          media: {
+            type: 'photo',
+            media: detailThumb,
+            caption: data.caption,
+            parse_mode: 'HTML',
+            ...(data.isH ? { has_spoiler: true } : {}),
+          },
+          reply_markup: data.replyMarkup,
+        })
+        return
+      } catch {
+        // 详情图拉取/替换失败时静默回退到封面（若为 H 仍补打剧透遮罩）
+      }
+    }
+  }
+
+  if (data.isH) {
+    try {
+      await tgCall(env, 'editMessageMedia', {
+        inline_message_id: chosen.inline_message_id,
+        media: {
+          type: 'photo',
+          media: data.photoUrl,
+          caption: data.caption,
+          parse_mode: 'HTML',
+          has_spoiler: true,
+        },
+        reply_markup: data.replyMarkup,
+      })
+    } catch {
+      // ignore if message cannot be edited
+    }
   }
 }
 
@@ -949,6 +1045,6 @@ export async function processTelegramUpdate(
   } else if (update.inline_query) {
     await handleInlineQuery(env, update.inline_query, workerOrigin)
   } else if (update.chosen_inline_result) {
-    await handleChosenInlineResult(env, update.chosen_inline_result)
+    await handleChosenInlineResult(env, update.chosen_inline_result, workerOrigin)
   }
 }

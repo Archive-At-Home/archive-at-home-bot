@@ -44,13 +44,22 @@ export interface TgChat {
   type: 'private' | 'group' | 'supergroup' | 'channel'
 }
 
+export interface TgMessageEntity {
+  type: string
+  offset: number
+  length: number
+  url?: string
+}
+
 export interface TgMessage {
   message_id: number
   from?: TgUser
   chat: TgChat
   text?: string
+  entities?: TgMessageEntity[]
   caption?: string
-  caption_entities?: unknown[]
+  caption_entities?: TgMessageEntity[]
+  via_bot?: TgUser
 }
 
 export interface TgCallbackQuery {
