@@ -49,7 +49,7 @@ async function loadNamespaceDict(
     let res = cache ? await cache.match(req) : undefined
 
     if (!res) {
-      res = await fetch(req)
+      res = await fetchWithTimeout(url, { method: 'GET' }, 4000)
       if (!res.ok) return {}
       if (cache) {
         const clone = new Response(res.clone().body, {
@@ -69,6 +69,46 @@ async function loadNamespaceDict(
   } catch {
     return {}
   }
+}
+
+async function translateTagsViaRelay(
+  env: Env,
+  rawTags: string[]
+): Promise<{ labels: Record<string, string>; translated: Record<string, string> } | null> {
+  if (!rawTags.length) return { labels: {}, translated: {} }
+  const relayOrigins = parseRelayOrigins(env)
+  const proxySecret = (env.EH_API_PROXY_SECRET || '').trim()
+
+  for (const origin of relayOrigins) {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+    if (proxySecret) headers['X-Proxy-Secret'] = proxySecret
+    try {
+      const res = await fetchWithTimeout(
+        `${origin}/tags/translate`,
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ tags: rawTags.slice(0, 200) }),
+        },
+        2500
+      )
+      if (!res.ok) continue
+      const data = (await res.json()) as {
+        ok?: boolean
+        labels?: Record<string, string>
+        translated?: Record<string, string>
+      }
+      if (data?.ok && data.translated) {
+        return {
+          labels: data.labels || {},
+          translated: data.translated || {},
+        }
+      }
+    } catch {
+      // 小鸡离线或超时，无缝降级到 CF Pages 静态分片字典
+    }
+  }
+  return null
 }
 
 function parseRelayOrigins(env: Env): string[] {
@@ -402,29 +442,40 @@ export async function getGalleryInfo(
   const userGpCost =
     (Math.floor((filesize / 1e6) * 20) + 1) * (nowSec - posted > 31536000 ? 3 : 1)
 
-  // Group tags by namespace & translate using lightweight cached JSON dicts
+  // Group tags by namespace & translate:
+  // 1) Primary: 小鸡 gdata-relay /tags/translate（实时同步 EhTagTranslation，极小载荷 <1KB）
+  // 2) Fallback: Cloudflare Pages 静态分片字典 TAG_BASE_URL（小鸡离线时无缝降级兜底）
   const rawTags: string[] = Array.isArray(info.tags) ? info.tags : []
   const byNs = new Map<string, string[]>()
   for (const t of rawTags) {
     const idx = t.indexOf(':')
     if (idx <= 0) continue
-    const ns = t.slice(0, idx)
+    const ns = t.slice(0, idx).toLowerCase()
     const key = t.slice(idx + 1)
     if (!byNs.has(ns)) byNs.set(ns, [])
     byNs.get(ns)!.push(key)
   }
 
   const namespaces = Array.from(byNs.keys())
-  const dicts = await Promise.all(namespaces.map((ns) => loadNamespaceDict(env, ns)))
+  const relayTrans = await translateTagsViaRelay(env, rawTags)
+  const fallbackDicts = relayTrans
+    ? null
+    : await Promise.all(namespaces.map((ns) => loadNamespaceDict(env, ns)))
 
   const tagLines: string[] = []
   namespaces.forEach((ns, i) => {
-    const dict = dicts[i] || {}
-    const label = NS_LABELS[ns] || ns
+    const dict = fallbackDicts ? fallbackDicts[i] || {} : null
+    const label =
+      (relayTrans?.labels && relayTrans.labels[ns]) || NS_LABELS[ns] || ns
     const translated = byNs
       .get(ns)!
       .slice(0, 18)
-      .map((k) => `#${escapeHtml((dict[k] || k).replace(/\s+/g, '_'))}`)
+      .map((k) => {
+        const zh = relayTrans
+          ? relayTrans.translated[`${ns}:${k}`]
+          : dict?.[k]
+        return `#${escapeHtml((zh || k).replace(/\s+/g, '_'))}`
+      })
     if (translated.length) {
       tagLines.push(`${label}：${translated.join(' ')}`)
     }
