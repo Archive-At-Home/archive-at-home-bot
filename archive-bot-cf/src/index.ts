@@ -1,4 +1,5 @@
 import { ensureSchema } from './db'
+import { fetchProxiedImage, verifySignedProxyImg } from './ehentai'
 import { BOT_COMMANDS, processTelegramUpdate } from './handlers'
 import { tgCall } from './telegram'
 import type { Env, TgUpdate } from './types'
@@ -28,6 +29,33 @@ export default {
         JSON.stringify({ ok: true, service: 'archive-at-home-bot (Cloudflare Workers)' }),
         { status: 200, headers: JSON_HEADERS }
       )
+    }
+
+    // 签名缩略图反代入口（443 HTTPS 供 Telegram 拉取指定 /s/ 页 H@H 缩略图，HMAC 防盗刷 + CF 边缘缓存）
+    if (request.method === 'GET' && url.pathname === '/img') {
+      const targetUrl = (url.searchParams.get('u') || '').trim()
+      const exp = (url.searchParams.get('exp') || '').trim()
+      const sig = (url.searchParams.get('sig') || '').trim()
+      const valid = await verifySignedProxyImg(env, targetUrl, exp, sig)
+      if (!valid) {
+        return new Response('Forbidden', { status: 403 })
+      }
+
+      const cache = (caches as unknown as { default?: Cache }).default
+      const cacheKey = new Request(url.toString(), { method: 'GET' })
+      if (cache) {
+        const hit = await cache.match(cacheKey)
+        if (hit) return hit
+      }
+
+      const imgRes = await fetchProxiedImage(env, targetUrl)
+      if (!imgRes) {
+        return new Response('Bad Gateway', { status: 502 })
+      }
+      if (cache) {
+        ctx.waitUntil(cache.put(cacheKey, imgRes.clone()))
+      }
+      return imgRes
     }
 
     // 一键初始化端点：注册 Telegram Webhook + 命令菜单 + 初始化 D1 表结构
@@ -102,7 +130,7 @@ export default {
 
       // 使用 ctx.waitUntil 异步执行解析（支持最长 45 秒归档等待），立即返回 200 给 Telegram 防止超时重试
       ctx.waitUntil(
-        processTelegramUpdate(env, update).catch((err) => {
+        processTelegramUpdate(env, update, url.origin).catch((err) => {
           console.error('[bot] update error:', err)
         })
       )

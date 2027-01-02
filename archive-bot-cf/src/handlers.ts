@@ -240,6 +240,20 @@ async function replyGalleryInfo(
     } catch (err) {
       if (
         err instanceof TelegramApiError &&
+        thumbOverride &&
+        photo !== info.thumb &&
+        /wrong type of the web page content|failed to get http url content/i.test(err.description)
+      ) {
+        // 指定页缩略图拉取失败时安全降级回画廊封面，避免整条解析失败
+        await sendPhoto(env, chatId, info.thumb, {
+          caption: info.captionHtml,
+          replyMarkup,
+          hasSpoiler,
+          parseMode: 'HTML',
+          replyToMessageId,
+        })
+      } else if (
+        err instanceof TelegramApiError &&
         photoProxy &&
         !photo.startsWith(photoProxy) &&
         /wrong type of the web page content|failed to get http url content/i.test(err.description)
@@ -267,7 +281,7 @@ async function replyGalleryInfo(
   }
 }
 
-async function handleMessage(env: Env, msg: TgMessage) {
+async function handleMessage(env: Env, msg: TgMessage, workerOrigin?: string) {
   const text = (msg.text || '').trim()
   if (!text || !msg.from) return
 
@@ -502,7 +516,7 @@ async function handleMessage(env: Env, msg: TgMessage) {
   const sampleMatch = text.match(SAMPLE_URL_RE)
   if (sampleMatch) {
     try {
-      const resolved = await resolveSampleToGallery(env, sampleMatch[0])
+      const resolved = await resolveSampleToGallery(env, sampleMatch[0], workerOrigin)
       await replyGalleryInfo(
         env,
         chatId,
@@ -698,7 +712,7 @@ async function handleCallbackQuery(env: Env, query: TgCallbackQuery) {
   }
 }
 
-async function handleInlineQuery(env: Env, iq: TgInlineQuery) {
+async function handleInlineQuery(env: Env, iq: TgInlineQuery, workerOrigin?: string) {
   const query = (iq.query || '').trim()
   const bot = await getBotIdentity(env)
 
@@ -745,7 +759,7 @@ async function handleInlineQuery(env: Env, iq: TgInlineQuery) {
       gid = galleryMatch[1]
       token = galleryMatch[2]
     } else if (sampleMatch) {
-      const resolved = await resolveSampleToGallery(env, sampleMatch[0])
+      const resolved = await resolveSampleToGallery(env, sampleMatch[0], workerOrigin)
       gid = resolved.gid
       token = resolved.token
       galleryUrl = resolved.galleryUrl
@@ -822,13 +836,17 @@ async function handleChosenInlineResult(env: Env, chosen: TgChosenInlineResult) 
   }
 }
 
-export async function processTelegramUpdate(env: Env, update: TgUpdate): Promise<void> {
+export async function processTelegramUpdate(
+  env: Env,
+  update: TgUpdate,
+  workerOrigin?: string
+): Promise<void> {
   if (update.message) {
-    await handleMessage(env, update.message)
+    await handleMessage(env, update.message, workerOrigin)
   } else if (update.callback_query) {
     await handleCallbackQuery(env, update.callback_query)
   } else if (update.inline_query) {
-    await handleInlineQuery(env, update.inline_query)
+    await handleInlineQuery(env, update.inline_query, workerOrigin)
   } else if (update.chosen_inline_result) {
     await handleChosenInlineResult(env, update.chosen_inline_result)
   }

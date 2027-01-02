@@ -71,11 +71,164 @@ async function loadNamespaceDict(
   }
 }
 
+function parseRelayOrigins(env: Env): string[] {
+  return String(env.EH_API_PROXY_URLS || '')
+    .split(/[\s,;]+/)
+    .map((s) => s.trim())
+    .filter((s) => /^https?:\/\//i.test(s))
+    .map((s) => {
+      try {
+        return new URL(s).origin
+      } catch {
+        return ''
+      }
+    })
+    .filter(Boolean)
+}
+
+function getImgSignSecret(env: Env): string {
+  return String(env.EH_API_PROXY_SECRET || env.WEBHOOK_SECRET || env.BOT_TOKEN || '').trim()
+}
+
+async function hmacSha256Hex(secret: string, message: string): Promise<string> {
+  const enc = new TextEncoder()
+  const key = await crypto.subtle.importKey(
+    'raw',
+    enc.encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  )
+  const sig = await crypto.subtle.sign('HMAC', key, enc.encode(message))
+  return Array.from(new Uint8Array(sig))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('')
+}
+
+function constantTimeEq(a: string, b: string): boolean {
+  if (a.length !== b.length) return false
+  let diff = 0
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i)
+  return diff === 0
+}
+
+export async function buildSignedProxyImgUrl(
+  env: Env,
+  workerOrigin: string,
+  imgUrl: string,
+  ttlSec = 7200
+): Promise<string | null> {
+  const secret = getImgSignSecret(env)
+  if (!secret || !workerOrigin || !imgUrl) return null
+  const exp = Math.floor(Date.now() / 1000) + ttlSec
+  const sig = await hmacSha256Hex(secret, `${exp}|${imgUrl}`)
+  const out = new URL('/img', workerOrigin)
+  out.searchParams.set('u', imgUrl)
+  out.searchParams.set('exp', String(exp))
+  out.searchParams.set('sig', sig)
+  return out.toString()
+}
+
+export async function verifySignedProxyImg(
+  env: Env,
+  imgUrl: string,
+  expStr: string,
+  sigHex: string
+): Promise<boolean> {
+  const secret = getImgSignSecret(env)
+  if (!secret || !imgUrl || !expStr || !sigHex) return false
+  const exp = Number.parseInt(expStr, 10)
+  if (!Number.isFinite(exp) || exp < Math.floor(Date.now() / 1000)) return false
+  const expected = await hmacSha256Hex(secret, `${exp}|${imgUrl}`)
+  return constantTimeEq(sigHex.toLowerCase(), expected)
+}
+
+export async function fetchProxiedImage(env: Env, imgUrl: string): Promise<Response | null> {
+  const relayOrigins = parseRelayOrigins(env)
+  const proxySecret = (env.EH_API_PROXY_SECRET || '').trim()
+
+  for (const origin of relayOrigins) {
+    const relayUrl = new URL('/img', origin)
+    relayUrl.searchParams.set('url', imgUrl)
+    const headers: Record<string, string> = {}
+    if (proxySecret) headers['X-Proxy-Secret'] = proxySecret
+    try {
+      const res = await fetch(relayUrl.toString(), { method: 'GET', headers })
+      if (res.ok && (res.headers.get('content-type') || '').toLowerCase().startsWith('image/')) {
+        return new Response(res.body, {
+          status: 200,
+          headers: {
+            'Content-Type': res.headers.get('content-type') || 'image/jpeg',
+            'Cache-Control': 'public, max-age=3600',
+          },
+        })
+      }
+    } catch {
+      // try next relay
+    }
+  }
+  return null
+}
+
+async function wrapSampleThumb(
+  env: Env,
+  rawImgUrl: string | null,
+  workerOrigin?: string
+): Promise<string | null> {
+  if (!rawImgUrl) return null
+  const photoProxy = (env.PHOTO_PROXY_URL || '').trim()
+  if (photoProxy) {
+    return photoProxy + rawImgUrl
+  }
+  if (workerOrigin && parseRelayOrigins(env).length > 0) {
+    return await buildSignedProxyImgUrl(env, workerOrigin, rawImgUrl)
+  }
+  return null
+}
+
 export async function resolveSampleToGallery(
   env: Env,
-  sampleUrl: string
+  sampleUrl: string,
+  workerOrigin?: string
 ): Promise<{ galleryUrl: string; gid: string; token: string; thumb: string | null }> {
-  const useEx = Boolean(env.EH_COOKIE && env.EH_COOKIE.trim())
+  const cookie = (env.EH_COOKIE || '').trim()
+  const relayOrigins = parseRelayOrigins(env)
+  const proxySecret = (env.EH_API_PROXY_SECRET || '').trim()
+
+  // 1. 优先通过自建小鸡反代池抓取 /s/ 页面（规避 CF 出口 IP 被 EH 拦截）
+  for (const origin of relayOrigins) {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+    if (proxySecret) headers['X-Proxy-Secret'] = proxySecret
+    try {
+      const res = await fetch(`${origin}/sample`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ url: sampleUrl, ...(cookie ? { cookie } : {}) }),
+      })
+      if (!res.ok) continue
+      const data = (await res.json()) as {
+        ok?: boolean
+        gallery_url?: string
+        gid?: string
+        token?: string
+        img_url?: string | null
+      }
+      if (data?.ok && data.gid && data.token) {
+        const thumb = await wrapSampleThumb(env, data.img_url || null, workerOrigin)
+        return {
+          galleryUrl: data.gallery_url || `https://e-hentai.org/g/${data.gid}/${data.token}/`,
+          gid: data.gid,
+          token: data.token,
+          thumb,
+        }
+      }
+    } catch {
+      // fall through to next relay / direct
+    }
+  }
+
+  // 2. 兜底直连
+  const useEx = Boolean(cookie)
   const targetUrl = useEx
     ? sampleUrl.replace('e-hentai.org', 'exhentai.org')
     : sampleUrl.replace('exhentai.org', 'e-hentai.org')
@@ -83,8 +236,8 @@ export async function resolveSampleToGallery(
   const headers: Record<string, string> = {
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36',
   }
-  if (useEx && env.EH_COOKIE) {
-    headers.Cookie = env.EH_COOKIE.trim()
+  if (useEx) {
+    headers.Cookie = cookie
   }
 
   const res = await fetch(targetUrl, { headers, redirect: 'follow' })
@@ -96,14 +249,9 @@ export async function resolveSampleToGallery(
 
   const gid = match[1]
   const token = match[2]
-  let thumb: string | null = null
-  const photoProxy = (env.PHOTO_PROXY_URL || '').trim()
-  if (photoProxy) {
-    const imgMatch = page.match(/id="img"[^>]*\ssrc="([^"]+)"/i)
-    if (imgMatch?.[1]) {
-      thumb = photoProxy + imgMatch[1].replace(/&amp;/g, '&')
-    }
-  }
+  const imgMatch = page.match(/id="img"[^>]*\ssrc="([^"]+)"/i)
+  const rawImgUrl = imgMatch?.[1] ? imgMatch[1].replace(/&amp;/g, '&') : null
+  const thumb = await wrapSampleThumb(env, rawImgUrl, workerOrigin)
 
   return {
     galleryUrl: `https://e-hentai.org/g/${gid}/${token}/`,
