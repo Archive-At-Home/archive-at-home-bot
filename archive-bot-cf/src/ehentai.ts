@@ -308,7 +308,49 @@ export async function resolveSampleToGallery(
 
   const relayReachable = relayOrigins.length === 0 ? false : anyRelayResponded
 
-  // 2. 兜底直连（CF 非英国边缘节点尝试抓取 /s/ 页面）
+  // 2. 故障转移：借道主控在线节点 WebSocket 代抓 ~4 KB /s/ HTML（节点绝不拉图，图仍由小鸡 /img 拉取转码）
+  const apiBase = (env.API_BASE || '').trim().replace(/\/+$/, '')
+  const adminToken = (env.ADMIN_TOKEN || '').trim()
+  if (apiBase && adminToken) {
+    try {
+      const res = await fetchWithTimeout(
+        `${apiBase}/api/v1/admin/sample-query`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${adminToken}`,
+          },
+          body: JSON.stringify({ url: sampleUrl }),
+        },
+        7500
+      )
+      if (res.ok) {
+        const data = (await res.json()) as {
+          ok?: boolean
+          gallery_url?: string
+          gid?: string
+          token?: string
+          img_url?: string | null
+        }
+        if (data?.ok && data.gid && data.token) {
+          // 即使小鸡因地区 451 抓不到 /s/ HTML，只要小鸡本身在线，仍由小鸡 /img 拉 H@H 图转 JPEG
+          const thumb = await wrapSampleThumb(env, data.img_url || null, workerOrigin, relayReachable)
+          return {
+            galleryUrl: data.gallery_url || `https://e-hentai.org/g/${data.gid}/${data.token}/`,
+            gid: data.gid,
+            token: data.token,
+            thumb,
+            thumbDegraded: Boolean(data.img_url && !thumb),
+          }
+        }
+      }
+    } catch {
+      // fall through to direct CF
+    }
+  }
+
+  // 3. 兜底直连（CF 边缘节点尝试抓取 /s/ 页面）
   const useEx = Boolean(cookie)
   const targetUrl = useEx
     ? sampleUrl.replace('e-hentai.org', 'exhentai.org')

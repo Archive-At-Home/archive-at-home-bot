@@ -6,6 +6,7 @@ export interface Env {
   BOT_ID?: string
   API_BASE?: string
   API_CLIENT?: string
+  ADMIN_TOKEN?: string
   ACCOUNT_BOT_USERNAME?: string
   DOCS_URL?: string
   TAG_BASE_URL?: string
