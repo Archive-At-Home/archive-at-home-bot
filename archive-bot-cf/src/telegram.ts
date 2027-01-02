@@ -93,7 +93,7 @@ export async function editMessageText(
   chatId: number,
   messageId: number,
   text: string,
-  opts: { replyMarkup?: InlineKeyboardMarkup; parseMode?: 'HTML' } = {}
+  opts: { replyMarkup?: InlineKeyboardMarkup; parseMode?: 'HTML'; disablePreview?: boolean } = {}
 ) {
   return await tgCall(env, 'editMessageText', {
     chat_id: chatId,
@@ -101,6 +101,7 @@ export async function editMessageText(
     text,
     ...(opts.replyMarkup ? { reply_markup: opts.replyMarkup } : {}),
     ...(opts.parseMode ? { parse_mode: opts.parseMode } : {}),
+    ...(opts.disablePreview ? { disable_web_page_preview: true } : {}),
   })
 }
 

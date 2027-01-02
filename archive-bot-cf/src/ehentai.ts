@@ -143,6 +143,26 @@ export async function verifySignedProxyImg(
   return constantTimeEq(sigHex.toLowerCase(), expected)
 }
 
+export class EhRelayDegradedError extends Error {
+  readonly degraded: boolean
+  constructor(message: string, degraded = true) {
+    super(message)
+    this.name = 'EhRelayDegradedError'
+    this.degraded = degraded
+  }
+}
+
+function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number
+): Promise<Response> {
+  return fetch(url, {
+    ...init,
+    signal: AbortSignal.timeout(timeoutMs),
+  })
+}
+
 export async function fetchProxiedImage(env: Env, imgUrl: string): Promise<Response | null> {
   const relayOrigins = parseRelayOrigins(env)
   const proxySecret = (env.EH_API_PROXY_SECRET || '').trim()
@@ -153,7 +173,7 @@ export async function fetchProxiedImage(env: Env, imgUrl: string): Promise<Respo
     const headers: Record<string, string> = {}
     if (proxySecret) headers['X-Proxy-Secret'] = proxySecret
     try {
-      const res = await fetch(relayUrl.toString(), { method: 'GET', headers })
+      const res = await fetchWithTimeout(relayUrl.toString(), { method: 'GET', headers }, 8000)
       if (res.ok && (res.headers.get('content-type') || '').toLowerCase().startsWith('image/')) {
         return new Response(res.body, {
           status: 200,
@@ -173,14 +193,15 @@ export async function fetchProxiedImage(env: Env, imgUrl: string): Promise<Respo
 async function wrapSampleThumb(
   env: Env,
   rawImgUrl: string | null,
-  workerOrigin?: string
+  workerOrigin?: string,
+  relayReachable = true
 ): Promise<string | null> {
   if (!rawImgUrl) return null
   const photoProxy = (env.PHOTO_PROXY_URL || '').trim()
   if (photoProxy) {
     return photoProxy + rawImgUrl
   }
-  if (workerOrigin && parseRelayOrigins(env).length > 0) {
+  if (relayReachable && workerOrigin && parseRelayOrigins(env).length > 0) {
     return await buildSignedProxyImgUrl(env, workerOrigin, rawImgUrl)
   }
   return null
@@ -190,21 +211,38 @@ export async function resolveSampleToGallery(
   env: Env,
   sampleUrl: string,
   workerOrigin?: string
-): Promise<{ galleryUrl: string; gid: string; token: string; thumb: string | null }> {
+): Promise<{
+  galleryUrl: string
+  gid: string
+  token: string
+  thumb: string | null
+  thumbDegraded: boolean
+}> {
   const cookie = (env.EH_COOKIE || '').trim()
   const relayOrigins = parseRelayOrigins(env)
   const proxySecret = (env.EH_API_PROXY_SECRET || '').trim()
 
-  // 1. 优先通过自建小鸡反代池抓取 /s/ 页面（规避 CF 出口 IP 被 EH 拦截）
+  let anyRelayResponded = false
+
+  // 1. 优先通过自建小鸡反代池抓取 /s/ 页面（带短超时，小鸡离线时快速降级）
   for (const origin of relayOrigins) {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' }
     if (proxySecret) headers['X-Proxy-Secret'] = proxySecret
     try {
-      const res = await fetch(`${origin}/sample`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({ url: sampleUrl, ...(cookie ? { cookie } : {}) }),
-      })
+      const res = await fetchWithTimeout(
+        `${origin}/sample`,
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ url: sampleUrl, ...(cookie ? { cookie } : {}) }),
+        },
+        4500
+      )
+      const ctype = (res.headers.get('content-type') || '').toLowerCase()
+      // 若小鸡本身返回了 JSON（包括 404/502 上游地区限制），说明小鸡在线，/img 仍可用
+      if (ctype.includes('application/json')) {
+        anyRelayResponded = true
+      }
       if (!res.ok) continue
       const data = (await res.json()) as {
         ok?: boolean
@@ -214,20 +252,23 @@ export async function resolveSampleToGallery(
         img_url?: string | null
       }
       if (data?.ok && data.gid && data.token) {
-        const thumb = await wrapSampleThumb(env, data.img_url || null, workerOrigin)
+        const thumb = await wrapSampleThumb(env, data.img_url || null, workerOrigin, true)
         return {
           galleryUrl: data.gallery_url || `https://e-hentai.org/g/${data.gid}/${data.token}/`,
           gid: data.gid,
           token: data.token,
           thumb,
+          thumbDegraded: Boolean(data.img_url && !thumb),
         }
       }
     } catch {
-      // fall through to next relay / direct
+      // 小鸡离线或超时，继续尝试下一反代或降级兜底
     }
   }
 
-  // 2. 兜底直连
+  const relayReachable = relayOrigins.length === 0 ? false : anyRelayResponded
+
+  // 2. 兜底直连（CF 非英国边缘节点尝试抓取 /s/ 页面）
   const useEx = Boolean(cookie)
   const targetUrl = useEx
     ? sampleUrl.replace('e-hentai.org', 'exhentai.org')
@@ -240,24 +281,43 @@ export async function resolveSampleToGallery(
     headers.Cookie = cookie
   }
 
-  const res = await fetch(targetUrl, { headers, redirect: 'follow' })
-  const page = await res.text()
+  let page = ''
+  try {
+    const res = await fetchWithTimeout(targetUrl, { headers, redirect: 'follow' }, 5000)
+    if (!res.ok) {
+      throw new EhRelayDegradedError(`sample page HTTP ${res.status}`, true)
+    }
+    page = await res.text()
+  } catch (err) {
+    if (err instanceof EhRelayDegradedError) throw err
+    throw new EhRelayDegradedError(
+      err instanceof Error ? err.message : 'sample page unreachable',
+      true
+    )
+  }
+
   const match = page.match(GALLERY_URL_RE)
   if (!match) {
-    throw new Error('未在 /s/ 页面中找到画廊链接')
+    // 若明确是无效页面，而非反代宕机/IP拦截
+    const isInvalidPage = /invalid page/i.test(page)
+    throw new EhRelayDegradedError(
+      isInvalidPage ? '无效的单页链接' : '未在 /s/ 页面中找到画廊链接',
+      !isInvalidPage || !relayReachable
+    )
   }
 
   const gid = match[1]
   const token = match[2]
   const imgMatch = page.match(/id="img"[^>]*\ssrc="([^"]+)"/i)
   const rawImgUrl = imgMatch?.[1] ? imgMatch[1].replace(/&amp;/g, '&') : null
-  const thumb = await wrapSampleThumb(env, rawImgUrl, workerOrigin)
+  const thumb = await wrapSampleThumb(env, rawImgUrl, workerOrigin, relayReachable)
 
   return {
     galleryUrl: `https://e-hentai.org/g/${gid}/${token}/`,
     gid,
     token,
     thumb,
+    thumbDegraded: !relayReachable && !env.PHOTO_PROXY_URL?.trim(),
   }
 }
 
@@ -296,7 +356,11 @@ export async function getGalleryInfo(
       headers['X-Proxy-Secret'] = proxySecret
     }
     try {
-      const res = await fetch(endpoint, { method: 'POST', headers, body: payload })
+      const res = await fetchWithTimeout(
+        endpoint,
+        { method: 'POST', headers, body: payload },
+        isProxy ? 4500 : 5000
+      )
       if (!res.ok) {
         lastErr = `E-Hentai API HTTP ${res.status}`
         continue
@@ -315,21 +379,21 @@ export async function getGalleryInfo(
       }
       const meta = json.gmetadata?.[0]
       if (!meta || meta.error) {
-        throw new Error(meta?.error || '未找到画廊元数据')
+        throw new EhRelayDegradedError(meta?.error || '未找到画廊元数据', false)
       }
       info = meta
       break
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      if (!msg.includes('HTTP') && !msg.includes('非 JSON') && !msg.includes('fetch')) {
+      if (err instanceof EhRelayDegradedError) {
         throw err
       }
+      const msg = err instanceof Error ? err.message : String(err)
       lastErr = msg
     }
   }
 
   if (!info) {
-    throw new Error(lastErr || '获取画廊元数据失败')
+    throw new EhRelayDegradedError(lastErr || '获取画廊元数据失败', true)
   }
 
   const filesize = Number(info.filesize || 0)

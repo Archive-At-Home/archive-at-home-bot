@@ -19,6 +19,7 @@ import {
   setUserPrefs,
 } from './db'
 import {
+  EhRelayDegradedError,
   GALLERY_URL_RE,
   SAMPLE_URL_RE,
   escapeHtml,
@@ -187,6 +188,46 @@ async function replyNeedLogin(
   })
 }
 
+const DEGRADED_BANNER = '⚠️ A@H解析业务降级，暂不支持解析详情图片'
+
+function buildGalleryKeyboard(
+  env: Env,
+  botUsername: string,
+  chatType: string,
+  galleryUrl: string,
+  gid: string,
+  token: string
+): InlineKeyboardMarkup {
+  const keyboard: InlineKeyboardButton[][] = [
+    [{ text: '🌐 跳转画廊', url: galleryUrl }],
+  ]
+  if (chatType === 'private') {
+    keyboard[0].push({
+      text: '📦 归档下载',
+      callback_data: `dl|${gid}|${token}`,
+    })
+    if (env.AD_TEXT && env.AD_URL) {
+      keyboard.push([{ text: env.AD_TEXT, url: env.AD_URL }])
+    }
+  } else {
+    keyboard[0].push({
+      text: '🤖 在 Bot 中打开',
+      url: `https://t.me/${botUsername}?start=${gid}_${token}`,
+    })
+  }
+  return { inline_keyboard: keyboard }
+}
+
+function buildDegradedGalleryText(galleryUrl: string, gid: string, extraNote?: string): string {
+  return (
+    `${DEGRADED_BANNER}\n\n` +
+    `🆔 画廊 ID：<code>${escapeHtml(gid)}</code>\n` +
+    `🔗 画廊链接：${escapeHtml(galleryUrl)}` +
+    (extraNote ? `\n${extraNote}` : '') +
+    `\n\n💡 归档解析核心业务仍可正常使用，点击下方按钮即可直接获取归档链接。`
+  )
+}
+
 async function replyGalleryInfo(
   env: Env,
   chatId: number,
@@ -195,43 +236,44 @@ async function replyGalleryInfo(
   gid: string,
   token: string,
   replyToMessageId?: number,
-  thumbOverride?: string | null
+  thumbOverride?: string | null,
+  thumbDegraded = false
 ) {
   const waitMsg = await sendMessage(env, chatId, '🔍 正在解析画廊信息...', {
     replyToMessageId,
   })
 
   try {
-    const info = await getGalleryInfo(env, gid, token)
     const bot = await getBotIdentity(env)
-    const keyboard: InlineKeyboardButton[][] = [
-      [{ text: '🌐 跳转画廊', url: galleryUrl }],
-    ]
+    const replyMarkup = buildGalleryKeyboard(env, bot.username, chatType, galleryUrl, gid, token)
 
-    let hasSpoiler = info.isH
-    if (chatType === 'private') {
-      hasSpoiler = false
-      keyboard[0].push({
-        text: '📦 归档下载',
-        callback_data: `dl|${gid}|${token}`,
-      })
-      if (env.AD_TEXT && env.AD_URL) {
-        keyboard.push([{ text: env.AD_TEXT, url: env.AD_URL }])
+    let info
+    try {
+      info = await getGalleryInfo(env, gid, token)
+    } catch (err) {
+      if (err instanceof EhRelayDegradedError && err.degraded) {
+        await editMessageText(
+          env,
+          chatId,
+          waitMsg.message_id,
+          buildDegradedGalleryText(galleryUrl, gid),
+          { parseMode: 'HTML', replyMarkup, disablePreview: true }
+        )
+        return
       }
-    } else {
-      keyboard[0].push({
-        text: '🤖 在 Bot 中打开',
-        url: `https://t.me/${bot.username}?start=${gid}_${token}`,
-      })
+      throw err
     }
 
+    const hasSpoiler = chatType === 'private' ? false : info.isH
     const photo = thumbOverride || info.thumb
     const photoProxy = (env.PHOTO_PROXY_URL || '').trim()
-    const replyMarkup: InlineKeyboardMarkup = { inline_keyboard: keyboard }
+    const degradedCaption = thumbDegraded
+      ? `${DEGRADED_BANNER}（已回退画廊封面）\n\n${info.captionHtml}`
+      : info.captionHtml
 
     try {
       await sendPhoto(env, chatId, photo, {
-        caption: info.captionHtml,
+        caption: degradedCaption,
         replyMarkup,
         hasSpoiler,
         parseMode: 'HTML',
@@ -246,7 +288,7 @@ async function replyGalleryInfo(
       ) {
         // 指定页缩略图拉取失败时安全降级回画廊封面，避免整条解析失败
         await sendPhoto(env, chatId, info.thumb, {
-          caption: info.captionHtml,
+          caption: `${DEGRADED_BANNER}（已回退画廊封面）\n\n${info.captionHtml}`,
           replyMarkup,
           hasSpoiler,
           parseMode: 'HTML',
@@ -259,24 +301,35 @@ async function replyGalleryInfo(
         /wrong type of the web page content|failed to get http url content/i.test(err.description)
       ) {
         await sendPhoto(env, chatId, photoProxy + photo, {
-          caption: info.captionHtml,
+          caption: degradedCaption,
           replyMarkup,
           hasSpoiler,
           parseMode: 'HTML',
           replyToMessageId,
         })
       } else {
-        throw err
+        // 图片发送仍失败时降级为纯文本卡片，确保归档按钮始终可用
+        await editMessageText(
+          env,
+          chatId,
+          waitMsg.message_id,
+          `${DEGRADED_BANNER}\n\n${info.captionHtml}`,
+          { parseMode: 'HTML', replyMarkup, disablePreview: true }
+        )
+        return
       }
     }
 
     await deleteMessage(env, chatId, waitMsg.message_id)
-  } catch {
+  } catch (err) {
+    const isNotFound = err instanceof EhRelayDegradedError && !err.degraded
     await editMessageText(
       env,
       chatId,
       waitMsg.message_id,
-      '❌ 画廊解析失败，请检查链接或稍后再试'
+      isNotFound
+        ? '❌ 画廊不存在或链接 Token 有误，请检查后重试'
+        : `${DEGRADED_BANNER}\n请稍后再试，或直接发送画廊链接发起归档解析。`
     )
   }
 }
@@ -525,12 +578,19 @@ async function handleMessage(env: Env, msg: TgMessage, workerOrigin?: string) {
         resolved.gid,
         resolved.token,
         msg.message_id,
-        resolved.thumb
+        resolved.thumb,
+        resolved.thumbDegraded
       )
-    } catch {
-      await sendMessage(env, chatId, '❌ 样本页解析失败，请检查链接或稍后再试', {
-        replyToMessageId: msg.message_id,
-      })
+    } catch (err) {
+      const isDegraded = err instanceof EhRelayDegradedError && err.degraded
+      await sendMessage(
+        env,
+        chatId,
+        isDegraded
+          ? `${DEGRADED_BANNER}\n请改发画廊主页链接（/g/...）直接发起归档解析。`
+          : '❌ 样本页解析失败，请检查链接或稍后再试',
+        { replyToMessageId: msg.message_id }
+      )
     }
   }
 }
@@ -754,6 +814,7 @@ async function handleInlineQuery(env: Env, iq: TgInlineQuery, workerOrigin?: str
     let token = ''
     let galleryUrl = query
     let sampleThumb: string | null = null
+    let thumbDegraded = false
 
     if (galleryMatch) {
       gid = galleryMatch[1]
@@ -764,11 +825,9 @@ async function handleInlineQuery(env: Env, iq: TgInlineQuery, workerOrigin?: str
       token = resolved.token
       galleryUrl = resolved.galleryUrl
       sampleThumb = resolved.thumb
+      thumbDegraded = resolved.thumbDegraded
     }
 
-    const info = await getGalleryInfo(env, gid, token)
-    const photoUrl = sampleThumb || info.thumb
-    const resultId = crypto.randomUUID()
     const replyMarkup: InlineKeyboardMarkup = {
       inline_keyboard: [
         [
@@ -778,8 +837,42 @@ async function handleInlineQuery(env: Env, iq: TgInlineQuery, workerOrigin?: str
       ],
     }
 
+    let info
+    try {
+      info = await getGalleryInfo(env, gid, token)
+    } catch (err) {
+      if (err instanceof EhRelayDegradedError && err.degraded) {
+        await tgCall(env, 'answerInlineQuery', {
+          inline_query_id: iq.id,
+          cache_time: 0,
+          results: [
+            {
+              type: 'article',
+              id: crypto.randomUUID(),
+              title: DEGRADED_BANNER,
+              description: `画廊 #${gid} · 点击发送直达解析入口`,
+              reply_markup: replyMarkup,
+              input_message_content: {
+                message_text: buildDegradedGalleryText(galleryUrl, gid),
+                parse_mode: 'HTML',
+                disable_web_page_preview: true,
+              },
+            },
+          ],
+        })
+        return
+      }
+      throw err
+    }
+
+    const photoUrl = sampleThumb || info.thumb
+    const captionHtml = thumbDegraded
+      ? `${DEGRADED_BANNER}（已回退画廊封面）\n\n${info.captionHtml}`
+      : info.captionHtml
+    const resultId = crypto.randomUUID()
+
     if (info.isH) {
-      await saveInlineSpoiler(env.BOT_DB, resultId, photoUrl, info.captionHtml, replyMarkup)
+      await saveInlineSpoiler(env.BOT_DB, resultId, photoUrl, captionHtml, replyMarkup)
     }
 
     await tgCall(env, 'answerInlineQuery', {
@@ -792,13 +885,14 @@ async function handleInlineQuery(env: Env, iq: TgInlineQuery, workerOrigin?: str
           photo_url: photoUrl,
           thumbnail_url: photoUrl,
           title: info.title || '画廊预览',
-          caption: info.captionHtml,
+          caption: captionHtml,
           reply_markup: replyMarkup,
           parse_mode: 'HTML',
         },
       ],
     })
-  } catch {
+  } catch (err) {
+    const isDegraded = err instanceof EhRelayDegradedError && err.degraded
     await tgCall(env, 'answerInlineQuery', {
       inline_query_id: iq.id,
       cache_time: 0,
@@ -806,8 +900,15 @@ async function handleInlineQuery(env: Env, iq: TgInlineQuery, workerOrigin?: str
         {
           type: 'article',
           id: crypto.randomUUID(),
-          title: '获取画廊信息失败',
-          input_message_content: { message_text: '获取画廊信息失败，请检查链接或稍后再试' },
+          title: isDegraded ? DEGRADED_BANNER : '获取画廊信息失败',
+          description: isDegraded
+            ? '请改发画廊主页链接（/g/...）直接发起归档解析'
+            : '请检查链接或稍后再试',
+          input_message_content: {
+            message_text: isDegraded
+              ? `${DEGRADED_BANNER}\n请改发画廊主页链接（/g/...）直接发起归档解析。`
+              : '获取画廊信息失败，请检查链接或稍后再试',
+          },
         },
       ],
     })
