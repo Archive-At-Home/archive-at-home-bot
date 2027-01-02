@@ -9,14 +9,17 @@ import {
   resetApiKey,
 } from './aah-api'
 import {
+  getGalleryCard,
   getSavedArchiveLink,
   getUserApiKey,
   getUserPrefs,
   popInlineSpoiler,
   saveArchiveLink,
+  saveGalleryCard,
   saveInlineSpoiler,
   setUserApiKey,
   setUserPrefs,
+  updateGalleryCardPhoto,
 } from './db'
 import {
   EhRelayDegradedError,
@@ -34,9 +37,11 @@ import {
   deleteMessage,
   editMessageCaption,
   editMessageText,
+  editRichMessage,
   getBotIdentity,
   sendMessage,
   sendPhoto,
+  sendRichMessage,
   tgCall,
 } from './telegram'
 import type {
@@ -88,6 +93,19 @@ function buildLoginMarkup(env: Env, botUsername: string, botId: number): InlineK
   }
 }
 
+function buildSettingsRichHtml(prefs: DownloadPrefs): string {
+  return (
+    `<h3>⚙️ 下载偏好设置</h3>\n` +
+    `<table bordered striped compact>` +
+    `<tr><td>默认画质</td><td><b>${prefs.resampled ? '重采样 (1280x)' : '原档 (Original)'}</b></td></tr>` +
+    `<tr><td>压缩包标题</td><td><b>${prefs.jpTitle ? '日语标题' : '英文 / 默认标题'}</b></td></tr>` +
+    `</table>\n` +
+    `<details><summary>💡 什么是原档 / 重采样无损切换？</summary>` +
+    `<p>服务端固定解锁原档，已解锁的链接可免费无损切换 1280x 重采样与英 / 日标题，不会额外消耗 GP。</p>` +
+    `</details>`
+  )
+}
+
 function buildSettingsText(prefs: DownloadPrefs): string {
   return (
     `⚙️ <b>下载偏好设置</b>\n\n` +
@@ -95,6 +113,32 @@ function buildSettingsText(prefs: DownloadPrefs): string {
     `• 压缩包标题：<b>${prefs.jpTitle ? '日语标题' : '英文 / 默认标题'}</b>\n\n` +
     `<i>说明：服务端固定解锁原档，已解锁的链接可免费无损切换重采样与标题语言，不会额外消耗 GP。</i>`
   )
+}
+
+function buildGalleryRichHtml(
+  photoUrl: string,
+  richBodyHtml: string,
+  opts: {
+    hasSpoiler?: boolean
+    figCaption?: string
+    bannerText?: string
+    footerHtml?: string
+  } = {}
+): string {
+  const safePhoto = escapeHtml(photoUrl)
+  const spoilerAttr = opts.hasSpoiler ? ' tg-spoiler' : ''
+  const figCap = opts.figCaption ? `<figcaption>${opts.figCaption}</figcaption>` : ''
+  const parts: string[] = [
+    `<figure><img src="${safePhoto}"${spoilerAttr}/>${figCap}</figure>`,
+  ]
+  if (opts.bannerText) {
+    parts.push(`<blockquote>${escapeHtml(opts.bannerText)}</blockquote>`)
+  }
+  parts.push(richBodyHtml)
+  if (opts.footerHtml) {
+    parts.push(`<hr/>`, opts.footerHtml)
+  }
+  return parts.join('\n')
 }
 
 function buildSettingsMarkup(prefs: DownloadPrefs): InlineKeyboardMarkup {
@@ -281,52 +325,74 @@ async function replyGalleryInfo(
       : baseCaption
 
     let sentPhotoMsg: { message_id: number } | null = null
+    let usedRichCard = false
+
+    // 优先使用 Bot API 10.1+ 文章模式（内嵌图 + 紧凑表格 + 双折叠块，突破 1024 字符上限）
+    const initialRichHtml = buildGalleryRichHtml(photo, info.richBodyHtml, {
+      hasSpoiler,
+      figCaption: sampleUpgradePromise ? '⏳ 正在下载详情图片...' : undefined,
+      bannerText: thumbDegraded ? `${DEGRADED_BANNER}（已回退画廊封面）` : undefined,
+    })
     try {
-      sentPhotoMsg = await sendPhoto(env, chatId, photo, {
-        caption: initialCaption,
-        replyMarkup,
-        hasSpoiler,
-        parseMode: 'HTML',
+      const richRes = await sendRichMessage(env, chatId, initialRichHtml, {
         replyToMessageId,
+        replyMarkup,
       })
-    } catch (err) {
-      if (
-        err instanceof TelegramApiError &&
-        thumbOverride &&
-        photo !== info.thumb &&
-        /wrong type of the web page content|failed to get http url content/i.test(err.description)
-      ) {
-        // 指定页缩略图拉取失败时安全降级回画廊封面，避免整条解析失败
-        sentPhotoMsg = await sendPhoto(env, chatId, info.thumb, {
-          caption: `${DEGRADED_BANNER}（已回退画廊封面）\n\n${info.captionHtml}`,
-          replyMarkup,
-          hasSpoiler,
-          parseMode: 'HTML',
-          replyToMessageId,
-        })
-      } else if (
-        err instanceof TelegramApiError &&
-        photoProxy &&
-        !photo.startsWith(photoProxy) &&
-        /wrong type of the web page content|failed to get http url content/i.test(err.description)
-      ) {
-        sentPhotoMsg = await sendPhoto(env, chatId, photoProxy + photo, {
+      sentPhotoMsg = { message_id: richRes.message_id }
+      usedRichCard = true
+      await saveGalleryCard(env.BOT_DB, chatId, richRes.message_id, {
+        photoUrl: photo,
+        hasSpoiler,
+        richBodyHtml: info.richBodyHtml,
+      }).catch(() => {})
+    } catch {
+      // 文章模式失败时自动平滑降级到传统 sendPhoto
+      try {
+        sentPhotoMsg = await sendPhoto(env, chatId, photo, {
           caption: initialCaption,
           replyMarkup,
           hasSpoiler,
           parseMode: 'HTML',
           replyToMessageId,
         })
-      } else {
-        // 图片发送仍失败时降级为纯文本卡片，确保归档按钮始终可用
-        await editMessageText(
-          env,
-          chatId,
-          waitMsg.message_id,
-          `${DEGRADED_BANNER}\n\n${info.captionHtml}`,
-          { parseMode: 'HTML', replyMarkup, disablePreview: true }
-        )
-        return
+      } catch (err) {
+        if (
+          err instanceof TelegramApiError &&
+          thumbOverride &&
+          photo !== info.thumb &&
+          /wrong type of the web page content|failed to get http url content/i.test(err.description)
+        ) {
+          sentPhotoMsg = await sendPhoto(env, chatId, info.thumb, {
+            caption: `${DEGRADED_BANNER}（已回退画廊封面）\n\n${info.captionHtml}`,
+            replyMarkup,
+            hasSpoiler,
+            parseMode: 'HTML',
+            replyToMessageId,
+          })
+        } else if (
+          err instanceof TelegramApiError &&
+          photoProxy &&
+          !photo.startsWith(photoProxy) &&
+          /wrong type of the web page content|failed to get http url content/i.test(err.description)
+        ) {
+          sentPhotoMsg = await sendPhoto(env, chatId, photoProxy + photo, {
+            caption: initialCaption,
+            replyMarkup,
+            hasSpoiler,
+            parseMode: 'HTML',
+            replyToMessageId,
+          })
+        } else {
+          // 图片发送仍失败时降级为纯文本卡片，确保归档按钮始终可用
+          await editMessageText(
+            env,
+            chatId,
+            waitMsg.message_id,
+            `${DEGRADED_BANNER}\n\n${info.captionHtml}`,
+            { parseMode: 'HTML', replyMarkup, disablePreview: true }
+          )
+          return
+        }
       }
     }
 
@@ -335,6 +401,43 @@ async function replyGalleryInfo(
     // 阶段 2（/s/ 详情链接）：封面已秒出后，等待并行拉取的指定页详情图并原地替换
     if (sampleUpgradePromise && sentPhotoMsg?.message_id) {
       const upgraded = await sampleUpgradePromise.catch(() => null)
+      if (usedRichCard) {
+        if (upgraded?.thumb) {
+          const upgradedRichHtml = buildGalleryRichHtml(upgraded.thumb, info.richBodyHtml, {
+            hasSpoiler,
+          })
+          try {
+            await editRichMessage(env, chatId, sentPhotoMsg.message_id, upgradedRichHtml, {
+              replyMarkup,
+            })
+            await updateGalleryCardPhoto(
+              env.BOT_DB,
+              chatId,
+              sentPhotoMsg.message_id,
+              upgraded.thumb
+            ).catch(() => {})
+            return
+          } catch {
+            // 详情图替换失败时回退保留封面并移除加载提示
+          }
+        }
+        const fallbackRichHtml = buildGalleryRichHtml(photo, info.richBodyHtml, {
+          hasSpoiler,
+          bannerText:
+            upgraded?.thumbDegraded || !upgraded?.thumb
+              ? `${DEGRADED_BANNER}（已回退画廊封面）`
+              : undefined,
+        })
+        try {
+          await editRichMessage(env, chatId, sentPhotoMsg.message_id, fallbackRichHtml, {
+            replyMarkup,
+          })
+        } catch {
+          // ignore if already edited
+        }
+        return
+      }
+
       if (upgraded?.thumb) {
         try {
           await tgCall(env, 'editMessageMedia', {
@@ -530,10 +633,10 @@ async function handleMessage(env: Env, msg: TgMessage, workerOrigin?: string) {
           return
         }
         const prefs = await getUserPrefs(env.BOT_DB, userId)
-        await sendMessage(env, chatId, buildSettingsText(prefs), {
+        await sendRichMessage(env, chatId, buildSettingsRichHtml(prefs), {
           replyToMessageId: msg.message_id,
           replyMarkup: buildSettingsMarkup(prefs),
-          parseMode: 'HTML',
+          fallbackHtml: buildSettingsText(prefs),
         })
         return
       }
@@ -548,20 +651,39 @@ async function handleMessage(env: Env, msg: TgMessage, workerOrigin?: string) {
           const data = await getMe(env, apiKey)
           const p = data.user || {}
           const prefs = await getUserPrefs(env.BOT_DB, userId)
-          let reply =
+          const balStr = Number(data.balance ?? 0).toLocaleString('en-US')
+          const statusBadge = p.status === 'active' ? '🟢 active' : escapeHtml(p.status || '—')
+          const fallbackReply =
             `🆔 用户 ID：${escapeHtml(p.id || '—')}\n` +
             `👤 昵称：${escapeHtml(p.nickname || '—')}\n` +
-            `📮 邮箱：${escapeHtml(p.email || '—')}\n` +
             `🔐 登录方式：${escapeHtml(p.provider || '—')}\n` +
             `📦 账号状态：${escapeHtml(p.status || '—')}\n` +
-            `💰 剩余 GP：${data.balance ?? 0}\n` +
+            `💰 剩余 GP：${balStr}\n` +
             `⚙️ 下载偏好：${formatPrefsLabel(prefs)}`
+
+          const richReply =
+            `<h3>👤 Archive-At-Home 账户信息</h3>\n` +
+            `<table bordered striped compact>` +
+            `<tr><td>昵称</td><td><b>${escapeHtml(p.nickname || '—')}</b></td></tr>` +
+            `<tr><td>剩余 GP</td><td><code>${balStr}</code></td></tr>` +
+            `<tr><td>下载偏好</td><td>${escapeHtml(formatPrefsLabel(prefs))}</td></tr>` +
+            `<tr><td>账号状态</td><td>${statusBadge}</td></tr>` +
+            `</table>\n` +
+            `<details><summary>🪪 账号标识与登录方式</summary>` +
+            `<ul>` +
+            `<li><b>用户 ID：</b><code>${escapeHtml(p.id || '—')}</code></li>` +
+            `<li><b>登录方式：</b>${escapeHtml(p.provider || '—')}</li>` +
+            (p.email ? `<li><b>邮箱：</b>${escapeHtml(p.email)}</li>` : '') +
+            `</ul></details>\n` +
+            `<details><summary>💡 什么是原档 / 重采样无损切换？</summary>` +
+            `<p>服务端固定解锁原档，已解锁链接可免费切换 1280x 重采样与英 / 日标题，不会额外消耗 GP。</p>` +
+            `</details>`
 
           if (chatType === 'private') {
             const accountBot = getAccountBotUsername(env)
-            await sendMessage(env, chatId, reply, {
+            await sendRichMessage(env, chatId, richReply, {
               replyToMessageId: msg.message_id,
-              parseMode: 'HTML',
+              fallbackHtml: fallbackReply,
               replyMarkup: {
                 inline_keyboard: [
                   [
@@ -578,9 +700,9 @@ async function handleMessage(env: Env, msg: TgMessage, workerOrigin?: string) {
               },
             })
           } else {
-            await sendMessage(env, chatId, reply, {
+            await sendRichMessage(env, chatId, richReply, {
               replyToMessageId: msg.message_id,
-              parseMode: 'HTML',
+              fallbackHtml: fallbackReply,
             })
           }
         } catch (err) {
@@ -713,9 +835,9 @@ async function handleCallbackQuery(env: Env, query: TgCallbackQuery) {
   if (data === 'open_settings') {
     await answerCallbackQuery(env, query.id)
     const prefs = await getUserPrefs(env.BOT_DB, userId)
-    await editMessageText(env, chatId, messageId, buildSettingsText(prefs), {
+    await editRichMessage(env, chatId, messageId, buildSettingsRichHtml(prefs), {
       replyMarkup: buildSettingsMarkup(prefs),
-      parseMode: 'HTML',
+      fallbackHtml: buildSettingsText(prefs),
     })
     return
   }
@@ -728,9 +850,9 @@ async function handleCallbackQuery(env: Env, query: TgCallbackQuery) {
     }
     await setUserPrefs(env.BOT_DB, userId, prefs)
     await answerCallbackQuery(env, query.id, `已保存：${formatPrefsLabel(prefs)}`)
-    await editMessageText(env, chatId, messageId, buildSettingsText(prefs), {
+    await editRichMessage(env, chatId, messageId, buildSettingsRichHtml(prefs), {
       replyMarkup: buildSettingsMarkup(prefs),
-      parseMode: 'HTML',
+      fallbackHtml: buildSettingsText(prefs),
     })
     return
   }
@@ -777,17 +899,32 @@ async function handleCallbackQuery(env: Env, query: TgCallbackQuery) {
       jpTitle: jpStr === '1',
     }
     await answerCallbackQuery(env, query.id, `已切换：${formatPrefsLabel(prefs)}`)
-    const baseCaption = stripStatusFooter(msg.caption || '')
     const cacheTag = saved.cached ? '（缓存）' : ''
     const gpTag =
       !saved.cached && typeof saved.gp_cost === 'number' ? ` · 消耗 ${saved.gp_cost} GP` : ''
+    const nextMarkup = buildDownloadResultMarkup(gid, token, saved.archive_url, prefs)
+
+    const richCard = await getGalleryCard(env.BOT_DB, chatId, messageId).catch(() => null)
+    if (richCard) {
+      const footerHtml =
+        `<p>✅ <b>下载链接获取成功${cacheTag}${gpTag}</b><br/>` +
+        `📦 当前版本：<b>${escapeHtml(formatPrefsLabel(prefs))}</b></p>`
+      const nextRichHtml = buildGalleryRichHtml(richCard.photoUrl, richCard.richBodyHtml, {
+        hasSpoiler: richCard.hasSpoiler,
+        footerHtml,
+      })
+      await editRichMessage(env, chatId, messageId, nextRichHtml, { replyMarkup: nextMarkup })
+      return
+    }
+
+    const baseCaption = stripStatusFooter(msg.caption || '')
     const nextCaption =
       `${baseCaption}\n\n✅ 下载链接获取成功${cacheTag}${gpTag}\n` +
       `📦 当前版本：<b>${formatPrefsLabel(prefs)}</b>`
 
     await editMessageCaption(env, chatId, messageId, nextCaption, {
       parseMode: 'HTML',
-      replyMarkup: buildDownloadResultMarkup(gid, token, saved.archive_url, prefs),
+      replyMarkup: nextMarkup,
     })
     return
   }
@@ -806,14 +943,24 @@ async function handleCallbackQuery(env: Env, query: TgCallbackQuery) {
       return
     }
 
+    const richCard = await getGalleryCard(env.BOT_DB, chatId, messageId).catch(() => null)
     const baseCaption = stripStatusFooter(msg.caption || '')
-    await editMessageCaption(
-      env,
-      chatId,
-      messageId,
-      `${baseCaption}\n\n⏳ 正在获取下载链接，请稍等...`,
-      { parseMode: 'HTML' }
-    )
+
+    if (richCard) {
+      const loadingRichHtml = buildGalleryRichHtml(richCard.photoUrl, richCard.richBodyHtml, {
+        hasSpoiler: richCard.hasSpoiler,
+        footerHtml: `<p>⏳ 正在获取下载链接，请稍等...</p>`,
+      })
+      await editRichMessage(env, chatId, messageId, loadingRichHtml).catch(() => {})
+    } else {
+      await editMessageCaption(
+        env,
+        chatId,
+        messageId,
+        `${baseCaption}\n\n⏳ 正在获取下载链接，请稍等...`,
+        { parseMode: 'HTML' }
+      )
+    }
 
     try {
       const result = await parseGallery(env, apiKey, gid, token, force)
@@ -835,33 +982,52 @@ async function handleCallbackQuery(env: Env, query: TgCallbackQuery) {
       const cacheTag = result.cached ? '（缓存）' : ''
       const gpTag =
         !result.cached && typeof result.gp_cost === 'number' ? ` · 消耗 ${result.gp_cost} GP` : ''
-      const nextCaption =
-        `${baseCaption}\n\n✅ 下载链接获取成功${cacheTag}${gpTag}\n` +
-        `📦 当前版本：<b>${formatPrefsLabel(prefs)}</b>`
+      const nextMarkup = buildDownloadResultMarkup(gid, token, result.archive_url, prefs)
 
-      await editMessageCaption(env, chatId, messageId, nextCaption, {
-        parseMode: 'HTML',
-        replyMarkup: buildDownloadResultMarkup(gid, token, result.archive_url, prefs),
-      })
+      if (richCard) {
+        const latestCard = (await getGalleryCard(env.BOT_DB, chatId, messageId).catch(() => null)) || richCard
+        const doneRichHtml = buildGalleryRichHtml(latestCard.photoUrl, latestCard.richBodyHtml, {
+          hasSpoiler: latestCard.hasSpoiler,
+          footerHtml:
+            `<p>✅ <b>下载链接获取成功${cacheTag}${gpTag}</b><br/>` +
+            `📦 当前版本：<b>${escapeHtml(formatPrefsLabel(prefs))}</b></p>`,
+        })
+        await editRichMessage(env, chatId, messageId, doneRichHtml, { replyMarkup: nextMarkup })
+      } else {
+        const nextCaption =
+          `${baseCaption}\n\n✅ 下载链接获取成功${cacheTag}${gpTag}\n` +
+          `📦 当前版本：<b>${formatPrefsLabel(prefs)}</b>`
+
+        await editMessageCaption(env, chatId, messageId, nextCaption, {
+          parseMode: 'HTML',
+          replyMarkup: nextMarkup,
+        })
+      }
     } catch (err) {
       const errText = err instanceof Error ? err.message : '解析失败'
-      await editMessageCaption(
-        env,
-        chatId,
-        messageId,
-        `${baseCaption}\n\n❌ 下载链接获取失败：${escapeHtml(errText)}`,
-        {
-          parseMode: 'HTML',
-          replyMarkup: {
-            inline_keyboard: [
-              [
-                { text: '🌐 跳转画廊', url: `https://e-hentai.org/g/${gid}/${token}/` },
-                { text: '🔄 重试下载', callback_data: `dl|${gid}|${token}` },
-              ],
-            ],
-          },
-        }
-      )
+      const retryMarkup: InlineKeyboardMarkup = {
+        inline_keyboard: [
+          [
+            { text: '🌐 跳转画廊', url: `https://e-hentai.org/g/${gid}/${token}/` },
+            { text: '🔄 重试下载', callback_data: `dl|${gid}|${token}` },
+          ],
+        ],
+      }
+      if (richCard) {
+        const errRichHtml = buildGalleryRichHtml(richCard.photoUrl, richCard.richBodyHtml, {
+          hasSpoiler: richCard.hasSpoiler,
+          footerHtml: `<p>❌ 下载链接获取失败：${escapeHtml(errText)}</p>`,
+        })
+        await editRichMessage(env, chatId, messageId, errRichHtml, { replyMarkup: retryMarkup })
+      } else {
+        await editMessageCaption(
+          env,
+          chatId,
+          messageId,
+          `${baseCaption}\n\n❌ 下载链接获取失败：${escapeHtml(errText)}`,
+          { parseMode: 'HTML', replyMarkup: retryMarkup }
+        )
+      }
     }
   }
 }

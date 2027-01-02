@@ -121,6 +121,74 @@ export async function editMessageCaption(
   })
 }
 
+export async function sendRichMessage(
+  env: Env,
+  chatId: number,
+  richHtml: string,
+  opts: {
+    replyToMessageId?: number
+    replyMarkup?: InlineKeyboardMarkup
+    fallbackHtml?: string
+  } = {}
+): Promise<{ message_id: number; usedRich: boolean }> {
+  try {
+    const res = await tgCall<{ message_id: number }>(env, 'sendRichMessage', {
+      chat_id: chatId,
+      rich_message: { html: richHtml },
+      ...(opts.replyToMessageId ? { reply_to_message_id: opts.replyToMessageId } : {}),
+      ...(opts.replyMarkup ? { reply_markup: opts.replyMarkup } : {}),
+    })
+    return { message_id: res.message_id, usedRich: true }
+  } catch (err) {
+    if (opts.fallbackHtml) {
+      console.warn('[telegram] sendRichMessage failed, falling back to sendMessage:', err)
+      const res = await sendMessage(env, chatId, opts.fallbackHtml, {
+        parseMode: 'HTML',
+        disableWebPagePreview: true,
+        replyToMessageId: opts.replyToMessageId,
+        replyMarkup: opts.replyMarkup,
+      })
+      return { message_id: res.message_id, usedRich: false }
+    }
+    throw err
+  }
+}
+
+export async function editRichMessage(
+  env: Env,
+  chatId: number,
+  messageId: number,
+  richHtml: string,
+  opts: {
+    replyMarkup?: InlineKeyboardMarkup
+    fallbackHtml?: string
+  } = {}
+): Promise<boolean> {
+  try {
+    await tgCall(env, 'editMessageText', {
+      chat_id: chatId,
+      message_id: messageId,
+      rich_message: { html: richHtml },
+      ...(opts.replyMarkup ? { reply_markup: opts.replyMarkup } : {}),
+    })
+    return true
+  } catch (err) {
+    if (err instanceof TelegramApiError && /message is not modified/i.test(err.description)) {
+      return true
+    }
+    if (opts.fallbackHtml) {
+      console.warn('[telegram] editRichMessage failed, falling back to editMessageText:', err)
+      await editMessageText(env, chatId, messageId, opts.fallbackHtml, {
+        parseMode: 'HTML',
+        disablePreview: true,
+        replyMarkup: opts.replyMarkup,
+      })
+      return false
+    }
+    throw err
+  }
+}
+
 export async function deleteMessage(env: Env, chatId: number, messageId: number) {
   try {
     await tgCall(env, 'deleteMessage', { chat_id: chatId, message_id: messageId })

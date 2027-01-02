@@ -569,6 +569,7 @@ export async function resolveSampleToGallery(
 
 export interface GalleryInfo {
   captionHtml: string
+  richBodyHtml: string
   isH: boolean
   thumb: string
   title: string
@@ -669,12 +670,15 @@ export async function getGalleryInfo(
     : await Promise.all(namespaces.map((ns) => loadNamespaceDict(env, ns)))
 
   const tagLines: string[] = []
+  const richTagItems: string[] = []
+  let totalTagCount = 0
   namespaces.forEach((ns, i) => {
     const dict = fallbackDicts ? fallbackDicts[i] || {} : null
     const label =
       (relayTrans?.labels && relayTrans.labels[ns]) || NS_LABELS[ns] || ns
-    const translated = byNs
-      .get(ns)!
+    const nsKeys = byNs.get(ns)!
+    totalTagCount += nsKeys.length
+    const translated = nsKeys
       .slice(0, 18)
       .map((k) => {
         const zh = relayTrans
@@ -684,6 +688,7 @@ export async function getGalleryInfo(
       })
     if (translated.length) {
       tagLines.push(`${label}：${translated.join(' ')}`)
+      richTagItems.push(`<li><b>${escapeHtml(label)}：</b>${translated.join(' ')}</li>`)
     }
   })
 
@@ -696,24 +701,67 @@ export async function getGalleryInfo(
   const titleJpn = escapeHtml(info.title_jpn || '—')
   const category = escapeHtml(info.category || '—')
   const uploader = escapeHtml(info.uploader || '—')
-  const ratingLine =
-    posted < nowSec - 172800 ? `⭐ 评分：${escapeHtml(String(info.rating || '—'))}\n` : ''
+  const uploaderUrl = `https://e-hentai.org/uploader/${encodeURIComponent(info.uploader || '')}`
+  const showRating = posted < nowSec - 172800
+  const ratingStr = escapeHtml(String(info.rating || '—'))
+  const filecount = Number(info.filecount || 0)
+  const ratingLine = showRating ? `⭐ 评分：${ratingStr}\n` : ''
 
+  // 经典 caption（用于内联模式与 sendPhoto 降级兜底；控制长度避免触发 Telegram 1024 字符上限）
+  const baseHeader = `📌 <b>${title}</b>\n${ratingLine}`
+  const baseMeta =
+    `📙 副标题：${titleJpn}\n` +
+    `📂 类型：${category} · 📄 ${filecount} 页\n` +
+    `👤 上传者：<a href="${uploaderUrl}">${uploader}</a>\n` +
+    `🕒 上传时间：${postedDate}\n`
+  const baseFooter = `\n💰 预计归档消耗：${userGpCost} GP`
+  let fittedTags = ''
+  if (tagLines.length) {
+    const budget = Math.max(0, 900 - baseHeader.length - baseMeta.length - baseFooter.length)
+    const kept: string[] = []
+    let used = 0
+    for (const line of tagLines) {
+      if (used + line.length + 1 > budget) break
+      kept.push(line)
+      used += line.length + 1
+    }
+    if (kept.length) {
+      fittedTags = `\n${kept.join('\n')}\n`
+    }
+  }
   const captionHtml =
-    `📌 主标题：${title}\n` +
-    ratingLine +
-    `<blockquote expandable>📙 副标题：${titleJpn}\n` +
-    `📂 类型：${category}\n` +
-    `👤 上传者：<a href="https://e-hentai.org/uploader/${encodeURIComponent(info.uploader || '')}">${uploader}</a>\n` +
-    `🕒 上传时间：${postedDate}\n` +
-    `📄 页数：${info.filecount || 0}\n` +
-    (tagLines.length ? `\n${tagLines.join('\n')}\n` : '') +
-    `\n💰 预计归档消耗：${userGpCost} GP</blockquote>`
+    `${baseHeader}<blockquote expandable>${baseMeta}${fittedTags}${baseFooter}</blockquote>`
+
+  // 文章模式主体（Bot API 10.1+ Rich Message：紧凑表格 + 双折叠块）
+  const ratingAndCost = showRating
+    ? `⭐ ${ratingStr} · 💰 <code>${userGpCost} GP</code>`
+    : `💰 <code>${userGpCost} GP</code>`
+  const richParts: string[] = [
+    `<h3>📌 ${title}</h3>`,
+    `<table bordered striped compact>` +
+      `<tr><td>类型 / 页数</td><td><b>${category}</b> · ${filecount} 页</td></tr>` +
+      `<tr><td>评分 / 消耗</td><td>${ratingAndCost}</td></tr>` +
+      `</table>`,
+    `<details><summary>📄 画廊详情（副标题 / 上传者 / 时间）</summary>` +
+      `<ul>` +
+      `<li><b>副标题：</b>${titleJpn}</li>` +
+      `<li><b>上传者：</b><a href="${uploaderUrl}">${uploader}</a></li>` +
+      `<li><b>上传时间：</b>${postedDate}</li>` +
+      `</ul></details>`,
+  ]
+  if (richTagItems.length) {
+    richParts.push(
+      `<details><summary>🏷 标签一览（共 ${totalTagCount} 项）</summary>` +
+        `<ul>${richTagItems.join('')}</ul></details>`
+    )
+  }
+  const richBodyHtml = richParts.join('\n')
 
   const thumb = String(info.thumb || '').replace('s.exhentai.org', 'ehgt.org')
 
   return {
     captionHtml,
+    richBodyHtml,
     isH: info.category !== 'Non-H',
     thumb,
     title: info.title || '',

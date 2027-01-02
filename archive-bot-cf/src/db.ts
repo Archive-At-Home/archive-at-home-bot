@@ -35,6 +35,17 @@ export async function ensureSchema(db: D1Database): Promise<void> {
         created_at INTEGER NOT NULL
       )
     `),
+    db.prepare(`
+      CREATE TABLE IF NOT EXISTS bot_gallery_cards (
+        chat_id TEXT NOT NULL,
+        message_id INTEGER NOT NULL,
+        photo_url TEXT NOT NULL,
+        has_spoiler INTEGER NOT NULL DEFAULT 0,
+        rich_body_html TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (chat_id, message_id)
+      )
+    `),
   ])
   schemaReady = true
 }
@@ -236,4 +247,63 @@ export async function popInlineSpoiler(
     isH: true,
     sampleUrl: null,
   }
+}
+
+export interface GalleryCardRecord {
+  photoUrl: string
+  hasSpoiler: boolean
+  richBodyHtml: string
+}
+
+export async function saveGalleryCard(
+  db: D1Database,
+  chatId: number,
+  messageId: number,
+  card: GalleryCardRecord
+): Promise<void> {
+  await ensureSchema(db)
+  const now = Math.floor(Date.now() / 1000)
+  await db
+    .prepare(
+      `INSERT OR REPLACE INTO bot_gallery_cards (chat_id, message_id, photo_url, has_spoiler, rich_body_html, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    )
+    .bind(String(chatId), messageId, card.photoUrl, card.hasSpoiler ? 1 : 0, card.richBodyHtml, now)
+    .run()
+}
+
+export async function getGalleryCard(
+  db: D1Database,
+  chatId: number,
+  messageId: number
+): Promise<GalleryCardRecord | null> {
+  await ensureSchema(db)
+  const row = await db
+    .prepare(
+      'SELECT photo_url, has_spoiler, rich_body_html FROM bot_gallery_cards WHERE chat_id = ? AND message_id = ?'
+    )
+    .bind(String(chatId), messageId)
+    .first<{ photo_url: string; has_spoiler: number; rich_body_html: string }>()
+  if (!row) return null
+  return {
+    photoUrl: row.photo_url,
+    hasSpoiler: row.has_spoiler === 1,
+    richBodyHtml: row.rich_body_html,
+  }
+}
+
+export async function updateGalleryCardPhoto(
+  db: D1Database,
+  chatId: number,
+  messageId: number,
+  photoUrl: string
+): Promise<void> {
+  await ensureSchema(db)
+  const now = Math.floor(Date.now() / 1000)
+  await db
+    .prepare(
+      'UPDATE bot_gallery_cards SET photo_url = ?, updated_at = ? WHERE chat_id = ? AND message_id = ?'
+    )
+    .bind(photoUrl, now, String(chatId), messageId)
+    .run()
 }
