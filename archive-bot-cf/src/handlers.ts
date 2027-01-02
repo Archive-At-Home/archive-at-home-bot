@@ -161,7 +161,7 @@ function buildDownloadResultMarkup(
 
 function stripStatusFooter(caption: string): string {
   return caption.replace(
-    /\n\n(?:⏳ 正在获取下载链接，请稍等\.\.\.|✅ 下载链接获取成功[\s\S]*|❌ 下载链接获取失败：[\s\S]*)$/,
+    /\n\n(?:⏳ 正在下载详情图片\.\.\.|⏳ 正在获取下载链接，请稍等\.\.\.|✅ 下载链接获取成功[\s\S]*|❌ 下载链接获取失败：[\s\S]*)$/,
     ''
   )
 }
@@ -239,7 +239,11 @@ async function replyGalleryInfo(
   token: string,
   replyToMessageId?: number,
   thumbOverride?: string | null,
-  thumbDegraded = false
+  thumbDegraded = false,
+  sampleUpgradePromise?: Promise<{
+    thumb: string | null
+    thumbDegraded: boolean
+  } | null>
 ) {
   const waitMsg = await sendMessage(env, chatId, '🔍 正在解析画廊信息...', {
     replyToMessageId,
@@ -269,13 +273,17 @@ async function replyGalleryInfo(
     const hasSpoiler = chatType === 'private' ? false : info.isH
     const photo = thumbOverride || info.thumb
     const photoProxy = (env.PHOTO_PROXY_URL || '').trim()
-    const degradedCaption = thumbDegraded
+    const baseCaption = thumbDegraded
       ? `${DEGRADED_BANNER}（已回退画廊封面）\n\n${info.captionHtml}`
       : info.captionHtml
+    const initialCaption = sampleUpgradePromise
+      ? `${baseCaption}\n\n⏳ 正在下载详情图片...`
+      : baseCaption
 
+    let sentPhotoMsg: { message_id: number } | null = null
     try {
-      await sendPhoto(env, chatId, photo, {
-        caption: degradedCaption,
+      sentPhotoMsg = await sendPhoto(env, chatId, photo, {
+        caption: initialCaption,
         replyMarkup,
         hasSpoiler,
         parseMode: 'HTML',
@@ -289,7 +297,7 @@ async function replyGalleryInfo(
         /wrong type of the web page content|failed to get http url content/i.test(err.description)
       ) {
         // 指定页缩略图拉取失败时安全降级回画廊封面，避免整条解析失败
-        await sendPhoto(env, chatId, info.thumb, {
+        sentPhotoMsg = await sendPhoto(env, chatId, info.thumb, {
           caption: `${DEGRADED_BANNER}（已回退画廊封面）\n\n${info.captionHtml}`,
           replyMarkup,
           hasSpoiler,
@@ -302,8 +310,8 @@ async function replyGalleryInfo(
         !photo.startsWith(photoProxy) &&
         /wrong type of the web page content|failed to get http url content/i.test(err.description)
       ) {
-        await sendPhoto(env, chatId, photoProxy + photo, {
-          caption: degradedCaption,
+        sentPhotoMsg = await sendPhoto(env, chatId, photoProxy + photo, {
+          caption: initialCaption,
           replyMarkup,
           hasSpoiler,
           parseMode: 'HTML',
@@ -323,6 +331,42 @@ async function replyGalleryInfo(
     }
 
     await deleteMessage(env, chatId, waitMsg.message_id)
+
+    // 阶段 2（/s/ 详情链接）：封面已秒出后，等待并行拉取的指定页详情图并原地替换
+    if (sampleUpgradePromise && sentPhotoMsg?.message_id) {
+      const upgraded = await sampleUpgradePromise.catch(() => null)
+      if (upgraded?.thumb) {
+        try {
+          await tgCall(env, 'editMessageMedia', {
+            chat_id: chatId,
+            message_id: sentPhotoMsg.message_id,
+            media: {
+              type: 'photo',
+              media: upgraded.thumb,
+              caption: info.captionHtml,
+              parse_mode: 'HTML',
+              ...(hasSpoiler ? { has_spoiler: true } : {}),
+            },
+            reply_markup: replyMarkup,
+          })
+          return
+        } catch {
+          // 详情图替换失败时回退保留封面并移除加载提示
+        }
+      }
+      const fallbackCaption =
+        upgraded?.thumbDegraded || !upgraded?.thumb
+          ? `${DEGRADED_BANNER}（已回退画廊封面）\n\n${info.captionHtml}`
+          : info.captionHtml
+      try {
+        await editMessageCaption(env, chatId, sentPhotoMsg.message_id, fallbackCaption, {
+          parseMode: 'HTML',
+          replyMarkup,
+        })
+      } catch {
+        // ignore if message was already edited (e.g. user clicked download)
+      }
+    }
   } catch (err) {
     const isNotFound = err instanceof EhRelayDegradedError && !err.degraded
     await editMessageText(
@@ -582,11 +626,35 @@ async function handleMessage(env: Env, msg: TgMessage, workerOrigin?: string) {
     return
   }
 
-  // Sample URL (/s/...) detection
+  // Sample URL (/s/...) detection: 两阶段极速响应（先 gtoken 拿封面秒出，同时并行拉取指定页详情图原地替换）
   const sampleMatch = searchableText.match(SAMPLE_URL_RE)
   if (sampleMatch) {
+    const normalizedSample = normalizeEhUrl(sampleMatch[0])
     try {
-      const resolved = await resolveSampleToGallery(env, normalizeEhUrl(sampleMatch[0]), workerOrigin)
+      const gt = await resolveSampleTokenViaGToken(env, normalizedSample)
+      if (gt.ok) {
+        const upgradePromise = resolveSampleToGallery(env, normalizedSample, workerOrigin).catch(
+          () => null
+        )
+        await replyGalleryInfo(
+          env,
+          chatId,
+          chatType,
+          gt.galleryUrl,
+          gt.gid,
+          gt.token,
+          msg.message_id,
+          null,
+          false,
+          upgradePromise
+        )
+        return
+      }
+      if (gt.invalidPage && !(env.EH_COOKIE || '').trim()) {
+        throw new EhRelayDegradedError('invalid_sample_or_ex_only', false)
+      }
+
+      const resolved = await resolveSampleToGallery(env, normalizedSample, workerOrigin)
       await replyGalleryInfo(
         env,
         chatId,
